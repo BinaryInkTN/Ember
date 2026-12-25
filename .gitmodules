@@ -1,0 +1,14 @@
+[submodule "third_party/opus"]
+	path = third_party/opus
+	url = https://gitlab.xiph.org/xiph/opus.git
+	branch = v1.5.2
+[submodule "third_party/quirc"]
+	path = third_party/quirc
+	url = https://github.com/dlbeer/quirc.git
+[submodule "third_party/speexdsp"]
+	path = third_party/speexdsp
+	url = https://gitlab.xiph.org/xiph/speexdsp.git
+[submodule "third_party/rnnoise"]
+	path = third_party/rnnoise
+	url = https://gitlab.xiph.org/xiph/rnnoise.git
+	branch = 0.1.x

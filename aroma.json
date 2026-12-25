@@ -1,0 +1,29 @@
+{
+  "project": {
+    "name": "Ember",
+    "package": "com.binaryinktn.ember",
+    "language": "c",
+    "version": "0.1.0",
+    "min_sdk": 24,
+    "target_sdk": 34,
+    "compile_sdk": 34
+  },
+  "bundle": {
+    "description": "Decentralized chat for everyone.",
+    "maintainer": "Yassine AHEMD ALI",
+    "license": "MIT",
+    "categories": "Utility;",
+    "resources": [
+      "tor-bundle/tor"
+    ]
+  },
+  "build": {
+    "sdk_version": "34",
+    "build_tools": "34.0.0",
+    "ndk_version": "25.2.9519653",
+    "cmake_version": "3.22.1"
+  },
+  "run": {
+    "device_serial": "INAQMR55GQUOW8YX"
+  }
+}

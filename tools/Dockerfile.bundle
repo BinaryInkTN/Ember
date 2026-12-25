@@ -1,0 +1,32 @@
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        dpkg-dev \
+        file \
+        libasound2-dev \
+        libcurl4-openssl-dev \
+        libegl1-mesa-dev \
+        libfreetype6-dev \
+        libgl1-mesa-dev \
+        libgles2-mesa-dev \
+        libpulse-dev \
+        libx11-dev \
+        libxcursor-dev \
+        libxext-dev \
+        libxi-dev \
+        libxinerama-dev \
+        libxrandr-dev \
+        libxrender-dev \
+        patchelf \
+        pkg-config \
+        python3 \
+        squashfs-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
