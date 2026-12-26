@@ -84,3 +84,4 @@ AROMA_CHAT_DATA_DIR=/tmp/ember_b AROMA_P2P_PORT=4321 AROMA_P2P_DISCOVERY_PORT=43
 ## License & credits
 
 MIT. Third-party libraries: AromaUI (MIT), Opus (BSD-3), SpeexDSP (BSD-3), RNNoise (BSD-3), quirc (ISC), SQLite3 (Public Domain), Tor (BSD-3), cJSON (MIT), stb_image (MIT), FreeType (FTL).
+# Ember
