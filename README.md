@@ -5,6 +5,8 @@ Decentralized, and end to end encryption for messages!
 ## Features
 
 <img src="image.png" width="400"/>
+<img src="image-1.png" width="400"/>
+<img src="image-2.png" width="400"/>
 
 - End-to-end encrypted messaging (X25519 + HKDF-SHA256 + ChaCha20-Poly1305)
 - Direct messages, group rooms, replies, edits, pins, forwarding, and file sharing
