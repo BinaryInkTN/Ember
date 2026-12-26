@@ -1,9 +1,10 @@
 # Ember
-
 Peer-to-peer chat and voice app built with AromaUI. 
 Decentralized, and end to end encryption for messages!
 
 ## Features
+
+![alt text](image.png)
 
 - End-to-end encrypted messaging (X25519 + HKDF-SHA256 + ChaCha20-Poly1305)
 - Direct messages, group rooms, replies, edits, pins, forwarding, and file sharing
