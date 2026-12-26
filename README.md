@@ -60,4 +60,3 @@ Requires Android SDK 34 and NDK 25.2.9519653.
 ## License & credits
 
 MIT. Third-party libraries: AromaUI (MIT), Opus (BSD-3), SpeexDSP (BSD-3), RNNoise (BSD-3), quirc (ISC), SQLite3 (Public Domain), Tor (BSD-3), cJSON (MIT), stb_image (MIT), FreeType (FTL).
-# Ember
