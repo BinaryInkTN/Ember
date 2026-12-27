@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "local_db.h"
 
 #include "cJSON.h"
@@ -55,7 +56,135 @@ bool local_db_save_store(const char *json, size_t len)
 #else
 
 #include "sqlite3.h"
+#include "e2ee.h"
+#include "vault.h"
 #include <pthread.h>
+#if !defined(_WIN32)
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#define DB_ENC_PREFIX "ember-enc:v1:"
+#define DB_ENC_PREFIX_LEN (sizeof(DB_ENC_PREFIX) - 1)
+
+static bool is_safe_regular_or_absent(const char *path)
+{
+#if !defined(_WIN32)
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return errno == ENOENT;
+    return S_ISREG(st.st_mode);
+#else
+    (void)path;
+    return true;
+#endif
+}
+
+static bool validate_db_dir(const char *data_dir)
+{
+#if !defined(_WIN32)
+    struct stat st;
+    if (lstat(data_dir, &st) != 0)
+        return false;
+    if (!S_ISDIR(st.st_mode))
+        return false;
+    if (st.st_uid != getuid())
+        return false;
+    (void)chmod(data_dir, 0700);
+    return true;
+#else
+    (void)data_dir;
+    return true;
+#endif
+}
+
+static void harden_db_file_perms(const char *db_path)
+{
+#if !defined(_WIN32)
+    if (!db_path || !db_path[0])
+        return;
+    struct stat st;
+    if (lstat(db_path, &st) == 0 && S_ISREG(st.st_mode))
+        chmod(db_path, 0600);
+    static const char *const suffixes[] = { "-wal", "-shm", "-journal" };
+    char side[700];
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        int n = snprintf(side, sizeof(side), "%s%s", db_path, suffixes[i]);
+        if (n > 0 && (size_t)n < sizeof(side) &&
+            lstat(side, &st) == 0 && S_ISREG(st.st_mode))
+            chmod(side, 0600);
+    }
+#else
+    (void)db_path;
+#endif
+}
+
+static char *seal_db_text(const char *plain, const char *domain)
+{
+    if (!plain || !domain || !vault_is_ready())
+        return NULL;
+    uint8_t *enc = NULL;
+    size_t enc_len = 0;
+    if (!vault_encrypt((const uint8_t *)plain, strlen(plain),
+                       (const uint8_t *)domain, strlen(domain),
+                       &enc, &enc_len))
+        return NULL;
+    size_t b64_cap = ((enc_len + 2) / 3) * 4 + 1;
+    char *out = malloc(DB_ENC_PREFIX_LEN + b64_cap);
+    if (!out) {
+        e2ee_secure_zero(enc, enc_len);
+        free(enc);
+        return NULL;
+    }
+    memcpy(out, DB_ENC_PREFIX, DB_ENC_PREFIX_LEN);
+    size_t n = e2ee_base64_encode(enc, enc_len, out + DB_ENC_PREFIX_LEN, b64_cap);
+    e2ee_secure_zero(enc, enc_len);
+    free(enc);
+    if (n == 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static char *open_db_text(const char *stored, const char *domain)
+{
+    if (!stored || !domain)
+        return NULL;
+    if (strncmp(stored, DB_ENC_PREFIX, DB_ENC_PREFIX_LEN) != 0)
+        return NULL; /* Not encrypted (legacy row) */
+    if (!vault_is_ready())
+        return NULL;
+    const char *b64 = stored + DB_ENC_PREFIX_LEN;
+    size_t b64_len = strlen(b64);
+    size_t enc_cap = (b64_len / 4) * 3 + 4;
+    uint8_t *enc = malloc(enc_cap);
+    if (!enc)
+        return NULL;
+    int enc_len = e2ee_base64_decode(b64, enc, enc_cap);
+    if (enc_len <= 0) {
+        free(enc);
+        return NULL;
+    }
+    uint8_t *plain = NULL;
+    size_t plain_len = 0;
+    bool ok = vault_decrypt(enc, (size_t)enc_len,
+                            (const uint8_t *)domain, strlen(domain),
+                            &plain, &plain_len);
+    e2ee_secure_zero(enc, (size_t)enc_len);
+    free(enc);
+    if (!ok || !plain)
+        return NULL;
+    char *out = realloc(plain, plain_len + 1);
+    if (!out) {
+        e2ee_secure_zero(plain, plain_len);
+        free(plain);
+        return NULL;
+    }
+    out[plain_len] = '\0';
+    return out;
+}
 
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -243,6 +372,17 @@ static bool bind_text(sqlite3_stmt *stmt, int index, const char *value)
                              SQLITE_TRANSIENT) == SQLITE_OK;
 }
 
+/* Records are stored encrypted. The searchable copies of names, e-mail etc.
+ * were never read back, so they are now left empty. */
+#define DB_RECORD_DOMAIN "db:record"
+static bool bind_sealed(sqlite3_stmt *stmt, int index, const char *value)
+{
+    char *sealed = seal_db_text(value ? value : "", DB_RECORD_DOMAIN);
+    bool ok = sealed && bind_text(stmt, index, sealed);
+    free(sealed);
+    return ok;
+}
+
 static bool bind_int(sqlite3_stmt *stmt, int index, int value)
 {
     return sqlite3_bind_int(stmt, index, value) == SQLITE_OK;
@@ -281,13 +421,34 @@ static char *print_unformatted(const cJSON *obj)
     return cJSON_PrintUnformatted(obj);
 }
 
-static cJSON *parse_text_column(sqlite3_stmt *stmt, int column)
+static cJSON *parse_text_column_domain(sqlite3_stmt *stmt, int column,
+                                       const char *domain)
 {
     const unsigned char *text = sqlite3_column_text(stmt, column);
-    cJSON *item = text ? cJSON_Parse((const char *)text) : NULL;
+    if (!text) {
+        g_bad_row = true;
+        return NULL;
+    }
+    const char *str = (const char *)text;
+    cJSON *item = NULL;
+    if (domain && strncmp(str, DB_ENC_PREFIX, DB_ENC_PREFIX_LEN) == 0) {
+        char *plain = open_db_text(str, domain);
+        if (plain) {
+            item = cJSON_Parse(plain);
+            e2ee_secure_zero(plain, strlen(plain));
+            free(plain);
+        }
+    } else {
+        item = cJSON_Parse(str);
+    }
     if (!item)
         g_bad_row = true;
     return item;
+}
+
+static cJSON *parse_text_column(sqlite3_stmt *stmt, int column)
+{
+    return parse_text_column_domain(stmt, column, DB_RECORD_DOMAIN);
 }
 
 static bool next_row(sqlite3_stmt *stmt)
@@ -306,6 +467,9 @@ static bool backup_damaged(void)
     sqlite3 *copy = NULL;
     bool ok = false;
     if (sqlite3_open(path, &copy) == SQLITE_OK) {
+#if !defined(_WIN32)
+        chmod(path, 0600);
+#endif
         sqlite3_backup *b = sqlite3_backup_init(copy, "main", g_db, "main");
         if (b) {
             ok = sqlite3_backup_step(b, -1) == SQLITE_DONE;
@@ -367,8 +531,48 @@ bool local_db_open(const char *data_dir, char *error, size_t error_size)
     }
     if (g_db)
         local_db_close();
-    snprintf(g_db_path, sizeof(g_db_path), "%s/aroma_community_chat.db",
-             data_dir);
+
+    /* Validate directory is a real directory owned by the current user. */
+    if (!validate_db_dir(data_dir)) {
+        set_error(error, error_size,
+                  "Local data directory is invalid or not owned by this user.");
+        return false;
+    }
+
+    /* Fail closed: establish OS-backed encryption vault BEFORE opening or
+     * modifying any SQLite database, WAL, or journal files. */
+    char vault_err[256] = "";
+    if (!vault_init(data_dir, vault_err, sizeof(vault_err))) {
+        char msg[384];
+        snprintf(msg, sizeof(msg),
+                 "Encrypted storage unavailable (%s). Unlock your system "
+                 "keyring (Secret Service) and restart Ember. Existing data "
+                 "was not modified.",
+                 vault_err[0] ? vault_err : "OS keystore unavailable");
+        set_error(error, error_size, msg);
+        return false;
+    }
+
+    int pn = snprintf(g_db_path, sizeof(g_db_path), "%s/aroma_community_chat.db",
+                      data_dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(g_db_path)) {
+        set_error(error, error_size, "Local database path is too long.");
+        return false;
+    }
+    /* Reject symlinks or special files on DB and sidecar files (TOCTOU guard). */
+    if (!is_safe_regular_or_absent(g_db_path)) {
+        set_error(error, error_size, "Database path is not a regular file.");
+        return false;
+    }
+    static const char *const side_sfx[] = { "-wal", "-shm", "-journal" };
+    for (size_t i = 0; i < sizeof(side_sfx) / sizeof(side_sfx[0]); ++i) {
+        char sp[700];
+        int sn = snprintf(sp, sizeof(sp), "%s%s", g_db_path, side_sfx[i]);
+        if (sn <= 0 || (size_t)sn >= sizeof(sp) || !is_safe_regular_or_absent(sp)) {
+            set_error(error, error_size, "Database sidecar path is invalid.");
+            return false;
+        }
+    }
     int rc = sqlite3_open_v2(
         g_db_path, &g_db,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
@@ -385,8 +589,11 @@ bool local_db_open(const char *data_dir, char *error, size_t error_size)
         return false;
     }
     sqlite3_busy_timeout(g_db, 3000);
+    harden_db_file_perms(g_db_path);
     if (!exec_sql("PRAGMA journal_mode=WAL;") ||
         !exec_sql("PRAGMA synchronous=NORMAL;") ||
+        !exec_sql("PRAGMA secure_delete=ON;") ||
+        !exec_sql("PRAGMA temp_store=MEMORY;") ||
         !exec_sql("PRAGMA foreign_keys=ON;") || !exec_sql(k_schema) ||
         !migrate_messages()) {
         set_error(error, error_size, sqlite3_errmsg(g_db));
@@ -394,6 +601,7 @@ bool local_db_open(const char *data_dir, char *error, size_t error_size)
         g_db = NULL;
         return false;
     }
+    harden_db_file_perms(g_db_path);
 
     (void)exec_sql(
         "ALTER TABLE identity ADD COLUMN about TEXT NOT NULL DEFAULT '';");
@@ -407,6 +615,9 @@ void local_db_close(void)
 {
     rows_free(&g_saved);
     if (g_db) {
+        sqlite3_wal_checkpoint_v2(g_db, NULL, SQLITE_CHECKPOINT_TRUNCATE,
+                                  NULL, NULL);
+        harden_db_file_perms(g_db_path);
         sqlite3_close(g_db);
         g_db = NULL;
     }
@@ -434,13 +645,14 @@ static char *load_identity_locked(size_t *out_len)
     if (next_row(stmt)) {
         const unsigned char *text = sqlite3_column_text(stmt, 0);
         if (text) {
-            size_t len = strlen((const char *)text);
-            result = malloc(len + 1);
-            if (result) {
-                memcpy(result, text, len + 1);
-                if (out_len)
-                    *out_len = len;
-            }
+            const char *str = (const char *)text;
+            result = strncmp(str, DB_ENC_PREFIX, DB_ENC_PREFIX_LEN) == 0
+                         ? open_db_text(str, DB_RECORD_DOMAIN)
+                         : strdup(str); /* row written by an older version */
+            if (result && out_len)
+                *out_len = strlen(result);
+            if (!result)
+                g_read_failed = true;
         }
     }
     sqlite3_finalize(stmt);
@@ -457,10 +669,18 @@ char *local_db_load_identity(size_t *out_len)
 
 static bool save_identity_db(const char *json, size_t len)
 {
-    if (!g_db || !json || g_read_failed)
+    if (!g_db || !json || g_read_failed || !vault_is_ready())
         return false;
     cJSON *root = cJSON_ParseWithLength(json, len);
     if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    /* Never persist plaintext private keys in SQLite. */
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "e2eePriv");
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "privateKey");
+    char *sanitized = cJSON_PrintUnformatted(root);
+    if (!sanitized) {
         cJSON_Delete(root);
         return false;
     }
@@ -471,25 +691,27 @@ static bool save_identity_db(const char *json, size_t len)
         "  raw_json)"
         " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     if (!stmt) {
+        cJSON_free(sanitized);
         cJSON_Delete(root);
         return false;
     }
     bool ok =
-        bind_text(stmt, 1, jstr_l(root, "peerId", "")) &&
+        bind_text(stmt, 1, "") &&
         bind_int(stmt, 2, jint_l(root, "userId", 0)) &&
-        bind_text(stmt, 3, jstr_l(root, "displayName", "")) &&
-        bind_text(stmt, 4, jstr_l(root, "username", "")) &&
-        bind_text(stmt, 5, jstr_l(root, "email", "")) &&
-        bind_text(stmt, 6, jstr_l(root, "about", "")) &&
-        bind_text(stmt, 7, jstr_l(root, "accentColor", "#D0BCFF")) &&
-        bind_text(stmt, 8, jstr_l(root, "presence", "online")) &&
+        bind_text(stmt, 3, "") &&
+        bind_text(stmt, 4, "") &&
+        bind_text(stmt, 5, "") &&
+        bind_text(stmt, 6, "") &&
+        bind_text(stmt, 7, "") &&
+        bind_text(stmt, 8, "") &&
         bind_int(stmt, 9,
                  jbool_l(root, "notificationsEnabled", true) ? 1 : 0) &&
-        bind_text(stmt, 10, jstr_l(root, "friendToken", "")) &&
-        bind_text(stmt, 11, json);
+        bind_text(stmt, 10, "") &&
+        bind_sealed(stmt, 11, sanitized);
     if (ok)
         ok = step_done(stmt);
     sqlite3_finalize(stmt);
+    cJSON_free(sanitized);
     cJSON_Delete(root);
     return ok;
 }
@@ -556,7 +778,7 @@ static bool delete_removed(Rows *next)
 
 static bool save_store_db(const char *json, size_t len)
 {
-    if (!g_db || !json || g_read_failed)
+    if (!g_db || !json || g_read_failed || !vault_is_ready())
         return false;
     cJSON *root = cJSON_ParseWithLength(json, len);
     if (!cJSON_IsObject(root)) {
@@ -655,13 +877,13 @@ static bool save_store_db(const char *json, size_t len)
             }
             reset_stmt(guild_stmt);
             ok = bind_int(guild_stmt, 1, guild_id) &&
-                 bind_text(guild_stmt, 2, jstr_l(guild, "name", "Server")) &&
-                 bind_text(guild_stmt, 3, jstr_l(guild, "description", "")) &&
-                 bind_text(guild_stmt, 4, jstr_l(guild, "iconColor", "#D0BCFF")) &&
+                 bind_text(guild_stmt, 2, "") &&
+                 bind_text(guild_stmt, 3, "") &&
+                 bind_text(guild_stmt, 4, "") &&
                  bind_int(guild_stmt, 5, jint_l(guild, "permissions", 31)) &&
                  bind_int(guild_stmt, 6, jbool_l(guild, "discoverable", true) ? 1 : 0) &&
                  bind_int(guild_stmt, 7, jbool_l(guild, "owner", true) ? 1 : 0) &&
-                 bind_text(guild_stmt, 8, raw) && step_done(guild_stmt);
+                 bind_sealed(guild_stmt, 8, raw) && step_done(guild_stmt);
             cJSON_free(raw);
             if (!ok)
                 break;
@@ -682,13 +904,13 @@ static bool save_store_db(const char *json, size_t len)
                 reset_stmt(channel_stmt);
                 ok = bind_int(channel_stmt, 1, channel_id) &&
                      bind_int(channel_stmt, 2, guild_id) &&
-                     bind_text(channel_stmt, 3, jstr_l(channel, "name", "channel")) &&
-                     bind_text(channel_stmt, 4, jstr_l(channel, "topic", "")) &&
-                     bind_text(channel_stmt, 5, jstr_l(channel, "kind", "text")) &&
-                     bind_text(channel_stmt, 6, jstr_l(channel, "category", "")) &&
+                     bind_text(channel_stmt, 3, "") &&
+                     bind_text(channel_stmt, 4, "") &&
+                     bind_text(channel_stmt, 5, "") &&
+                     bind_text(channel_stmt, 6, "") &&
                      bind_int(channel_stmt, 7, jint_l(channel, "position", 0)) &&
                      bind_int(channel_stmt, 8, jint_l(channel, "lastReadMessageId", 0)) &&
-                     bind_text(channel_stmt, 9, channel_raw) &&
+                     bind_sealed(channel_stmt, 9, channel_raw) &&
                      step_done(channel_stmt);
                 cJSON_free(channel_raw);
                 if (!ok)
@@ -708,17 +930,23 @@ static bool save_store_db(const char *json, size_t len)
                     ok = track_row(&next, channel_id, 0, guild_id, message,
                                    message_raw, &changed);
                     if (ok && changed) {
-                        reset_stmt(message_stmt);
-                        ok = bind_int(message_stmt, 1, jint_l(message, "id", 0)) &&
-                             bind_int(message_stmt, 2, channel_id) &&
-                             bind_int(message_stmt, 3, 0) &&
-                             bind_int(message_stmt, 4, guild_id) &&
-                             bind_int(message_stmt, 5, jint_l(message, "senderId", 0)) &&
-                             bind_text(message_stmt, 6, jstr_l(message, "content", "")) &&
-                             bind_text(message_stmt, 7, jstr_l(message, "createdAt", "")) &&
-                             bind_int(message_stmt, 8, jint_l(message, "replyToId", 0)) &&
-                             bind_text(message_stmt, 9, message_raw) &&
-                             step_done(message_stmt);
+                        char *sealed = seal_db_text(message_raw, "db:message:guild");
+                        if (!sealed) {
+                            ok = false;
+                        } else {
+                            reset_stmt(message_stmt);
+                            ok = bind_int(message_stmt, 1, jint_l(message, "id", 0)) &&
+                                 bind_int(message_stmt, 2, channel_id) &&
+                                 bind_int(message_stmt, 3, 0) &&
+                                 bind_int(message_stmt, 4, guild_id) &&
+                                 bind_int(message_stmt, 5, jint_l(message, "senderId", 0)) &&
+                                 bind_text(message_stmt, 6, "") &&
+                                 bind_text(message_stmt, 7, jstr_l(message, "createdAt", "")) &&
+                                 bind_int(message_stmt, 8, jint_l(message, "replyToId", 0)) &&
+                                 bind_text(message_stmt, 9, sealed) &&
+                                 step_done(message_stmt);
+                            free(sealed);
+                        }
                     }
                     cJSON_free(message_raw);
                 }
@@ -742,13 +970,13 @@ static bool save_store_db(const char *json, size_t len)
             }
             reset_stmt(dm_stmt);
             ok = bind_int(dm_stmt, 1, dm_id) &&
-                 bind_text(dm_stmt, 2, jstr_l(dm, "peerPeerId", "")) &&
+                 bind_text(dm_stmt, 2, "") &&
                  bind_int(dm_stmt, 3, jint_l(dm, "peerUserId", 0)) &&
-                 bind_text(dm_stmt, 4, jstr_l(dm, "peerDisplayName", "")) &&
-                 bind_text(dm_stmt, 5, jstr_l(dm, "peerUsername", "")) &&
+                 bind_text(dm_stmt, 4, "") &&
+                 bind_text(dm_stmt, 5, "") &&
                  bind_int(dm_stmt, 6, jint_l(dm, "lastReadMessageId", 0)) &&
                  bind_int(dm_stmt, 7, jint_l(dm, "peerLastReadMessageId", 0)) &&
-                 bind_text(dm_stmt, 8, raw) && step_done(dm_stmt);
+                 bind_sealed(dm_stmt, 8, raw) && step_done(dm_stmt);
             cJSON_free(raw);
             if (!ok)
                 break;
@@ -766,17 +994,23 @@ static bool save_store_db(const char *json, size_t len)
                 ok = track_row(&next, dm_id, 1, 0, message,
                                message_raw, &changed);
                 if (ok && changed) {
-                    reset_stmt(message_stmt);
-                    ok = bind_int(message_stmt, 1, jint_l(message, "id", 0)) &&
-                         bind_int(message_stmt, 2, dm_id) &&
-                         bind_int(message_stmt, 3, 1) &&
-                         bind_int(message_stmt, 4, 0) &&
-                         bind_int(message_stmt, 5, jint_l(message, "senderId", 0)) &&
-                         bind_text(message_stmt, 6, jstr_l(message, "content", "")) &&
-                         bind_text(message_stmt, 7, jstr_l(message, "createdAt", "")) &&
-                         bind_int(message_stmt, 8, jint_l(message, "replyToId", 0)) &&
-                         bind_text(message_stmt, 9, message_raw) &&
-                         step_done(message_stmt);
+                    char *sealed = seal_db_text(message_raw, "db:message:dm");
+                    if (!sealed) {
+                        ok = false;
+                    } else {
+                        reset_stmt(message_stmt);
+                        ok = bind_int(message_stmt, 1, jint_l(message, "id", 0)) &&
+                             bind_int(message_stmt, 2, dm_id) &&
+                             bind_int(message_stmt, 3, 1) &&
+                             bind_int(message_stmt, 4, 0) &&
+                             bind_int(message_stmt, 5, jint_l(message, "senderId", 0)) &&
+                             bind_text(message_stmt, 6, "") &&
+                             bind_text(message_stmt, 7, jstr_l(message, "createdAt", "")) &&
+                             bind_int(message_stmt, 8, jint_l(message, "replyToId", 0)) &&
+                             bind_text(message_stmt, 9, sealed) &&
+                             step_done(message_stmt);
+                        free(sealed);
+                    }
                 }
                 cJSON_free(message_raw);
             }
@@ -812,11 +1046,11 @@ static bool save_store_db(const char *json, size_t len)
             }
             reset_stmt(friend_stmt);
             ok = bind_int(friend_stmt, 1, jint_l(entry, "id", 0)) &&
-                 bind_text(friend_stmt, 2, jstr_l(entry, "peerId", "")) &&
-                 bind_text(friend_stmt, 3, jstr_l(entry, "displayName", "User")) &&
-                 bind_text(friend_stmt, 4, jstr_l(entry, "username", "")) &&
-                 bind_text(friend_stmt, 5, jstr_l(entry, "presence", "offline")) &&
-                 bind_text(friend_stmt, 6, raw) && step_done(friend_stmt);
+                 bind_text(friend_stmt, 2, "") &&
+                 bind_text(friend_stmt, 3, "") &&
+                 bind_text(friend_stmt, 4, "") &&
+                 bind_text(friend_stmt, 5, "") &&
+                 bind_sealed(friend_stmt, 6, raw) && step_done(friend_stmt);
             cJSON_free(raw);
         }
     }
@@ -847,11 +1081,11 @@ static bool save_store_db(const char *json, size_t len)
                 ok = bind_int(request_stmt, 1, jint_l(entry, "id", 0)) &&
                      bind_text(request_stmt, 2, directions[d]) &&
                      bind_int(request_stmt, 3, jint_l(user, "id", 0)) &&
-                     bind_text(request_stmt, 4, jstr_l(user, "peerId", "")) &&
-                     bind_text(request_stmt, 5, jstr_l(user, "displayName", "User")) &&
-                     bind_text(request_stmt, 6, jstr_l(user, "username", "")) &&
-                     bind_text(request_stmt, 7, jstr_l(entry, "createdAt", "")) &&
-                     bind_text(request_stmt, 8, raw) && step_done(request_stmt);
+                     bind_text(request_stmt, 4, "") &&
+                     bind_text(request_stmt, 5, "") &&
+                     bind_text(request_stmt, 6, "") &&
+                     bind_text(request_stmt, 7, "") &&
+                     bind_sealed(request_stmt, 8, raw) && step_done(request_stmt);
                 cJSON_free(raw);
             }
         }
@@ -881,13 +1115,13 @@ static bool save_store_db(const char *json, size_t len)
             reset_stmt(known_stmt);
             ok = bind_text(known_stmt, 1, peer_id) &&
                  bind_int(known_stmt, 2, jint_l(entry, "userId", 0)) &&
-                 bind_text(known_stmt, 3, jstr_l(entry, "displayName", "User")) &&
-                 bind_text(known_stmt, 4, jstr_l(entry, "username", "")) &&
-                 bind_text(known_stmt, 5, jstr_l(entry, "email", "")) &&
-                 bind_text(known_stmt, 6, jstr_l(entry, "presence", "offline")) &&
-                 bind_text(known_stmt, 7, jstr_l(entry, "host", "")) &&
+                 bind_text(known_stmt, 3, "") &&
+                 bind_text(known_stmt, 4, "") &&
+                 bind_text(known_stmt, 5, "") &&
+                 bind_text(known_stmt, 6, "") &&
+                 bind_text(known_stmt, 7, "") &&
                  bind_int(known_stmt, 8, jint_l(entry, "port", 0)) &&
-                 bind_text(known_stmt, 9, raw) && step_done(known_stmt);
+                 bind_sealed(known_stmt, 9, raw) && step_done(known_stmt);
             cJSON_free(raw);
         }
     }
@@ -913,12 +1147,12 @@ static bool save_store_db(const char *json, size_t len)
             }
             reset_stmt(attachment_stmt);
             ok = bind_int(attachment_stmt, 1, jint_l(entry, "id", 0)) &&
-                 bind_text(attachment_stmt, 2, jstr_l(entry, "filename", "attachment")) &&
-                 bind_text(attachment_stmt, 3, jstr_l(entry, "storedName", "")) &&
-                 bind_text(attachment_stmt, 4, jstr_l(entry, "contentType", "")) &&
+                 bind_text(attachment_stmt, 2, "") &&
+                 bind_text(attachment_stmt, 3, "") &&
+                 bind_text(attachment_stmt, 4, "") &&
                  bind_int64(attachment_stmt, 5,
                             (sqlite3_int64)jint_l(entry, "size", 0)) &&
-                 bind_text(attachment_stmt, 6, raw) && step_done(attachment_stmt);
+                 bind_sealed(attachment_stmt, 6, raw) && step_done(attachment_stmt);
             cJSON_free(raw);
         }
     }
@@ -1008,7 +1242,7 @@ static char *load_store_locked(size_t *out_len)
 {
     if (out_len)
         *out_len = 0;
-    if (!g_db)
+    if (!g_db || !vault_is_ready())
         return NULL;
 
     cJSON *root = cJSON_CreateObject();
@@ -1123,7 +1357,8 @@ static char *load_store_locked(size_t *out_len)
             int channel_id = sqlite3_column_int(messages, 0);
             int direct = sqlite3_column_int(messages, 1);
             int guild_id = sqlite3_column_int(messages, 2);
-            cJSON *message = parse_text_column(messages, 3);
+            cJSON *message = parse_text_column_domain(
+                messages, 3, direct ? "db:message:dm" : "db:message:guild");
             if (!message)
                 continue;
             cJSON *channel = NULL;

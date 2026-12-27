@@ -75,7 +75,7 @@ enum {
 };
 extern atomic_int s_android_picker_state;
 #endif
-#define CHANNEL_LIMIT 16
+#define CHANNEL_LIMIT 64 /* all servers and DMs together */
 #define MESSAGE_LIMIT 32
 #define PENDING_ATTACHMENT_LIMIT 10
 #define FRIEND_LIMIT 24
@@ -244,6 +244,7 @@ typedef struct App {
     AromaNode *section_label;
     AromaNode *search;
     AromaNode *status;
+    AromaNode *xfer_bar;
     AromaNode *invite_sheet;
     AromaNode *channels_sheet;
     AromaNode *channels_sheet_rooms_btn;
@@ -260,6 +261,9 @@ typedef struct App {
     AromaNode *invite_qr_hint;
     int invite_qr_size;
     AromaNode *create_room_sheet;
+    AromaNode *new_channel_sheet;
+    AromaNode *new_channel_name;
+    int new_channel_guild;
     AromaNode *create_room_name;
     AromaNode *create_room_topic;
     AromaNode *room_details_sheet;
@@ -468,6 +472,7 @@ extern AromaNode *s_friend_qr_canvas;
 extern AromaNode *s_friend_qr_label;
 extern AromaNode *s_friend_qr_label2;
 extern AromaNode *s_friend_qr_hint;
+extern AromaNode *s_friend_qr_button;
 extern int s_friend_qr_size;
 extern AromaNode *s_header_more_button;
 extern AromaNode *s_header_info_button;
@@ -587,7 +592,7 @@ bool on_lock_app(AromaNode *node, void *user_data);
 
 void viewer_poll(void);
 bool viewer_key(uint32_t key);
-bool on_view_images(AromaNode *node, void *user_data);
+bool viewer_open(int message_id, int attachment);
 
 bool fp_enabled(void);
 void fp_stop(void);
@@ -637,6 +642,8 @@ bool on_room_details_clicked(AromaNode *node, void *user_data);
 void fill_pins(void);
 bool on_create_room_submit(AromaNode *node, void *user_data);
 bool on_new_room_clicked(AromaNode *node, void *user_data);
+bool on_new_channel_clicked(AromaNode *node, void *user_data);
+bool on_create_channel_submit(AromaNode *node, void *user_data);
 void on_new_room_clicked_fab(void *user_data);
 
 bool on_edit_message_clicked(AromaNode *node, void *user_data);
@@ -651,6 +658,7 @@ bool on_forward_message_clicked(AromaNode *node, void *user_data);
 bool on_more_actions_clicked(AromaNode *node, void *user_data);
 void expire_delete_confirm(void);
 void rebuild_messages(void);
+void poll_message_downloads(void);
 void on_close_edit(void *user_data);
 bool on_save_edit_clicked(AromaNode *node, void *user_data);
 bool on_edit_submit(AromaNode *node, const char *text, void *user_data);

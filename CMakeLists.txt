@@ -16,6 +16,14 @@ if(NOT TARGET aroma)
     add_subdirectory("${AROMA_DIR}" aroma_sdk)
 endif()
 
+find_package(Threads REQUIRED)
+if(NOT TARGET sodium)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium" libsodium_build)
+endif()
+if(NOT TARGET noise-c)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/noise-c" noise_build)
+endif()
+
 add_library(speexdsp STATIC
     third_party/speexdsp/libspeexdsp/mdf.c
     third_party/speexdsp/libspeexdsp/preprocess.c
@@ -77,6 +85,7 @@ add_executable(22_community_chat
     src/net/nat.c
     src/net/p2p.c
     src/crypto/e2ee.c
+    src/crypto/vault.c
     src/storage/local_db.c
     src/qr/qr_scan.c
     src/qr/qr_code.c
@@ -89,7 +98,7 @@ add_executable(22_community_chat
     third_party/quirc/decode.c
     third_party/quirc/version_db.c
 )
-target_link_libraries(22_community_chat PRIVATE aroma SQLite3 speexdsp rnnoise)
+target_link_libraries(22_community_chat PRIVATE aroma SQLite3 speexdsp rnnoise sodium noise-c)
 target_include_directories(22_community_chat PRIVATE
     "${AROMA_DIR}/src/core"
     "${AROMA_DIR}/src/backends/graphics/utils"
@@ -102,6 +111,8 @@ target_include_directories(22_community_chat PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/voice"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/net"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/crypto"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/libsodium/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/noise-c/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/storage"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/qr"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
@@ -111,43 +122,7 @@ target_include_directories(22_community_chat PRIVATE
 )
 
 if(WIN32)
-    # Windows uses the built-in voice_tor.c fallback (no Rust WebRTC or
-    # PulseAudio dependencies) and Winsock for P2P networking.
-    target_link_libraries(22_community_chat PRIVATE
-        ws2_32 iphlpapi advapi32 user32 shell32 bcrypt pthread
-    )
-    # Produce a self-contained executable (no libwinpthread-1.dll needed).
-    target_link_options(22_community_chat PRIVATE -static)
-    # --- Bundled Tor: copied to <app dir>/tor, where nat.c looks for it ---
-    set(TOR_BUNDLE_WIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tor-bundle-win"
-        CACHE PATH "Extracted Windows Tor Expert Bundle (contains tor/tor.exe)")
-    if(EXISTS "${TOR_BUNDLE_WIN_DIR}/tor/tor.exe")
-        add_custom_command(TARGET 22_community_chat POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                "${TOR_BUNDLE_WIN_DIR}/tor" "$<TARGET_FILE_DIR:22_community_chat>/tor"
-            COMMENT "Bundling Tor next to the app"
-        )
-        if(EXISTS "${TOR_BUNDLE_WIN_DIR}/data")
-            add_custom_command(TARGET 22_community_chat POST_BUILD
-                COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                    "${TOR_BUNDLE_WIN_DIR}/data" "$<TARGET_FILE_DIR:22_community_chat>/data"
-                COMMENT "Bundling Tor GeoIP data next to the app"
-            )
-        endif()
-        install(DIRECTORY "${TOR_BUNDLE_WIN_DIR}/tor" DESTINATION .)
-        if(EXISTS "${TOR_BUNDLE_WIN_DIR}/data")
-            install(DIRECTORY "${TOR_BUNDLE_WIN_DIR}/data" DESTINATION .)
-        endif()
-        if(EXISTS "${TOR_BUNDLE_WIN_DIR}/docs")
-            install(DIRECTORY "${TOR_BUNDLE_WIN_DIR}/docs" DESTINATION .)
-        endif()
-    else()
-        message(WARNING
-            "Windows Tor not found at ${TOR_BUNDLE_WIN_DIR}/tor/tor.exe. "
-            "Extract the Windows Tor Expert Bundle there or pass "
-            "-DTOR_BUNDLE_WIN_DIR=<folder>; P2P networking will be unavailable.")
-    endif()
-    install(TARGETS 22_community_chat RUNTIME DESTINATION .)
+    message(FATAL_ERROR "Windows support has been removed from Ember.")
 elseif(NOT EMSCRIPTEN AND NOT ANDROID)
     set(AROMA_WEBRTC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/webrtc_engine")
     set(AROMA_WEBRTC_LIB "${AROMA_WEBRTC_DIR}/target/release/libaroma_webrtc.a")

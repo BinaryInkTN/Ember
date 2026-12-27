@@ -2,9 +2,9 @@
 #include "app_state.h"
 
 const Palette PALETTES[] = {
-    {"Ember", 0xFF000000, 0xFF532200, 0xFF120D0B, 0xFF140F0D, 0xFF19120E, 0xFF261E1A, 0xFF312823, 0xFF3A302B, 0xFFFFB68C, 0xFFFFDBC9, 0xFF763300, 0xFFFFDBC8, 0xFFEDE0DA, 0xFFD7C2B8, 0xFF6DD58C, 0xFFA08D84, 0xFFF2B8B5, 0xFF601410, 0xFFFFF2B8, 0xFFE6BEAB, 0xFF52443C},
-    {"Tide", 0xFF050B12, 0xFF00344F, 0xFF0A141F, 0xFF0C1824, 0xFF101D2A, 0xFF1A2A3A, 0xFF23374A, 0xFF2E4356, 0xFF8CCDFF, 0xFFCBE6FF, 0xFF004B70, 0xFFCBE6FE, 0xFFDFE8F1, 0xFFB5C6D6, 0xFF6DD58C, 0xFF7F93A6, 0xFFF2B8B5, 0xFF601410, 0xFFFFF2B8, 0xFFB5CAE0, 0xFF3A5064},
-    {"Moss", 0xFF070B07, 0xFF10380F, 0xFF0E150D, 0xFF111910, 0xFF151E14, 0xFF202B1E, 0xFF2A3727, 0xFF354332, 0xFFA6D693, 0xFFC1F3AD, 0xFF2A5022, 0xFFC1F3AC, 0xFFE2E8DC, 0xFFC0CBB9, 0xFF6DD58C, 0xFF8A9684, 0xFFF2B8B5, 0xFF601410, 0xFFFFF2B8, 0xFFBCCBB1, 0xFF434F3F},
+    {"Ember", 0xFF000000, 0xFF4D2B00, 0xFF0B0B0D, 0xFF141416, 0xFF1C1C1E, 0xFF242426, 0xFF2C2C2E, 0xFF3A3A3C, 0xFFFF9F0A, 0xFF000000, 0xFF4D2B00, 0xFFFFD699, 0xFFFFFFFF, 0xFFAEAEB2, 0xFF30D158, 0xFF8E918F, 0xFFFF453A, 0xFF4F1310, 0xFF64D2FF, 0xFFFFD699, 0xFF38383A},
+    {"Tide", 0xFF000000, 0xFF004080, 0xFF070C10, 0xFF0E161C, 0xFF152028, 0xFF1E2B35, 0xFF263642, 0xFF314452, 0xFF0A84FF, 0xFFFFFFFF, 0xFF004080, 0xFFD1E8FF, 0xFFF5FAFF, 0xFFAEC2D2, 0xFF30D158, 0xFF8E8E93, 0xFFFF453A, 0xFF4F1310, 0xFF64D2FF, 0xFFBFDBFE, 0xFF38383A},
+    {"Moss", 0xFF000000, 0xFF124D22, 0xFF070C08, 0xFF0F1611, 0xFF162019, 0xFF1E2B22, 0xFF26362B, 0xFF314437, 0xFF30D158, 0xFF000000, 0xFF124D22, 0xFFC8F7D4, 0xFFF5FBF6, 0xFFADC4B3, 0xFF30D158, 0xFF8E8E93, 0xFFFF453A, 0xFF4F1310, 0xFF64D2FF, 0xFFB8DFC2, 0xFF38383A},
 };
 const int PALETTE_COUNT = (int)(sizeof(PALETTES) / sizeof(PALETTES[0]));
 int s_palette;
@@ -125,10 +125,6 @@ static void repaint(AromaNode *n, const Palette *from, const Palette *to)
 static bool theme_path(char *out, size_t size)
 {
     const char *home = getenv("HOME");
-#ifdef _WIN32
-    if (!home || !*home)
-        home = getenv("USERPROFILE");
-#endif
     return home && *home &&
            snprintf(out, size, "%s/.ember-theme", home) < (int)size;
 }
@@ -163,7 +159,7 @@ static bool theme_path(char *out, size_t size)
     theme.colors.text_secondary = COLOR_MUTED;
     theme.colors.border = COLOR_SURFACE_OUTLINE;
     theme.colors.error = COLOR_ERROR;
-    theme.spacing.border_radius = 20;
+    theme.spacing.border_radius = 18;
     theme.spacing.border_width = 1;
     theme.typography.font_size = 14;
     theme.typography.line_height = 20;

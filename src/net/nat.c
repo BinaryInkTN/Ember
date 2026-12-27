@@ -108,8 +108,7 @@ static int socks_connect(const Dial *d)
     }
     if (m[0] != 5 || m[1] != 0) {
 
-        fprintf(stderr, "[tor] cannot reach %s (SOCKS reply %d)\n", d->host,
-                m[1]);
+        fprintf(stderr, "[tor] cannot reach peer (SOCKS reply %d)\n", m[1]);
         goto fail;
     }
     size_t discard_len = 0;
@@ -518,7 +517,7 @@ static void read_address(void)
     _putenv_s("AROMA_P2P_PUBLIC_HOST", text);
     _putenv_s("AROMA_P2P_PUBLIC_PORT", port);
     published = env_published = true;
-    fprintf(stderr, "[tor] friend code address: %s\n", text);
+    fprintf(stderr, "[tor] onion service ready\n");
 }
 
 static void read_progress(void)
@@ -730,8 +729,7 @@ static int socks_connect(const Dial *d)
     if (send(fd, m, len + 7, MSG_NOSIGNAL) != (ssize_t)(len + 7) ||
         (m[1] = 0, !read_all(fd, d->app_fd, m, 10, end)) || m[1]) {
 
-        fprintf(stderr, "[tor] cannot reach %s (SOCKS reply %d)\n", d->host,
-                m[1]);
+        fprintf(stderr, "[tor] cannot reach peer (SOCKS reply %d)\n", m[1]);
         goto fail;
     }
     return fd;
@@ -1108,7 +1106,7 @@ static void read_address(void)
     setenv("AROMA_P2P_PUBLIC_HOST", text, 1);
     setenv("AROMA_P2P_PUBLIC_PORT", port, 1);
     published = env_published = true;
-    fprintf(stderr, "[tor] friend code address: %s\n", text);
+    fprintf(stderr, "[tor] onion service ready\n");
 }
 
 static void read_progress(void)

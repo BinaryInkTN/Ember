@@ -40,6 +40,7 @@ AromaNode *s_friend_qr_canvas;
 AromaNode *s_friend_qr_label;
 AromaNode *s_friend_qr_label2;
 AromaNode *s_friend_qr_hint;
+AromaNode *s_friend_qr_button;
 int s_friend_qr_size = 180;
 AromaNode *s_header_more_button;
 AromaNode *s_header_info_button;
@@ -303,7 +304,7 @@ bool s_collapsed[CHANNEL_LIMIT];
     bool closed = false;
     AromaNode *const sheets[] = {
         g.invite_sheet, g.channels_sheet, g.actions_sheet, g.members_sheet,
-        g.create_room_sheet, g.edit_sheet, g.attach_sheet, g.friends_sheet,
+        g.create_room_sheet, g.new_channel_sheet, g.edit_sheet, g.attach_sheet, g.friends_sheet,
         g.room_details_sheet, s_info_sheet,
         s_message_sheet, g.forward_dialog, s_presence_sheet, s_friend_qr_sheet,
         s_call_sheet, s_request_sheet};
@@ -1034,6 +1035,14 @@ char s_friend_code[1024];
         hide_mention_nodes(true);
         g.captured_page = page;
     }
+    g.xfer_bar = aroma_progressbar_create(g.root, g.chat_x, g.header_height - 4,
+                                          g.chat_width, 4,
+                                          PROGRESS_TYPE_DETERMINATE);
+    if (g.xfer_bar) {
+        aroma_node_set_z_index(g.xfer_bar, 60);
+        aroma_node_set_hidden(g.xfer_bar, true);
+    }
+
     if (g.mobile_layout) {
         g.status = add_label(g.root, "Chats", g.chat_x + 10,
                              g.composer_y + 48, LABEL_STYLE_LABEL_SMALL,
@@ -1457,6 +1466,31 @@ char s_friend_code[1024];
         return false;
     }
 
+    g.new_channel_sheet = make_sheet(
+        "Add a channel", "Name it, then pick a type.", 230, "Cancel");
+    if (!g.new_channel_sheet)
+        return false;
+    AromaNode *channel_form =
+        aroma_bottom_sheet_get_content_area(g.new_channel_sheet);
+    if (!channel_form)
+        return false;
+    g.new_channel_name = aroma_textbox_create_ex(
+        channel_form, 0, 0, dialog_form_width, 52, "Channel name",
+        AROMA_TEXTBOX_OUTLINED);
+    if (!g.new_channel_name)
+        return false;
+    aroma_textbox_set_font(g.new_channel_name, g.body_font);
+    aroma_textbox_set_max_length(g.new_channel_name, 40);
+    if (!aroma_textbox_setup_events_ex(g.new_channel_name,
+                                       aroma_ui_request_redraw, NULL) ||
+        !add_button(channel_form, "Add text channel", 0, 76,
+                    dialog_form_width, 48, on_create_channel_submit,
+                    (void *)(intptr_t)0, BUTTON_TYPE_FILLED) ||
+        !add_button(channel_form, "Add voice channel", 0, 132,
+                    dialog_form_width, 48, on_create_channel_submit,
+                    (void *)(intptr_t)1, BUTTON_TYPE_TONAL))
+        return false;
+
     g.edit_sheet = make_sheet("Edit message", "", 132, "Cancel");
     if (!g.edit_sheet) {
         fprintf(stderr, "Failed to create the edit message sheet\n");
@@ -1509,7 +1543,7 @@ char s_friend_code[1024];
         (void)aroma_bottom_sheet_add_action(g.room_details_sheet, "Unfriend",
                                             on_unfriend_action, NULL);
 
-    g.attach_sheet = make_sheet("Attach a file", "", 184, "Cancel");
+    g.attach_sheet = make_sheet("Attach", "", 184, "Cancel");
     if (!g.attach_sheet) {
         fprintf(stderr, "Failed to create the attachment sheet\n");
         return false;
@@ -1610,7 +1644,7 @@ char s_friend_code[1024];
     aroma_container_set_clip_children(g.friends_list, true);
     rebuild_friends_list();
 
-    s_friend_qr_sheet = make_sheet("My friend code", "", 344, "Close");
+    s_friend_qr_sheet = make_sheet("Friend code", "", 344, "Close");
     if (!s_friend_qr_sheet) {
         fprintf(stderr, "Failed to create the friend QR sheet\n");
         return false;
@@ -1642,9 +1676,9 @@ char s_friend_code[1024];
             "Show this QR or send your code.",
             0, qr_size + 52, LABEL_STYLE_LABEL_SMALL, g.small_font,
             qr_muted);
-        add_button(friend_qr_content, "Copy friend code", 0, qr_size + 76,
-                   dialog_form_width, 44, on_copy_friend_code, NULL,
-                   BUTTON_TYPE_FILLED);
+        s_friend_qr_button = add_button(friend_qr_content, "Copy friend code",
+                   0, qr_size + 72, dialog_form_width, 48,
+                   on_copy_friend_code, NULL, BUTTON_TYPE_FILLED);
     }
 
     g.room_details_sheet = make_sheet("Room details", "", 48, "Close");
@@ -1768,7 +1802,7 @@ char s_friend_code[1024];
     AromaNode *mark = setup_node(0, add_auth_text(
         g.auth_page, AROMA_ICON_WHATSHOT, 0,
         card_y + 68 - font_line_height_dp(logo_font) / 2,
-        LABEL_STYLE_LABEL_LARGE, logo_font, COLOR_PRIMARY_DARK));
+        LABEL_STYLE_LABEL_LARGE, logo_font, COLOR_PRIMARY));
     center_label_x(mark, center_x, logo_font);
     AromaNode *welcome = setup_node(0, add_auth_text(
         g.auth_page, "Welcome to Ember", 0, card_y + 128,

@@ -200,20 +200,18 @@ static void splash_flame(float t)
 {
     static uint8_t rgba[LOGO * LOGO * 4];
     uint32_t bg = COLOR_CANVAS & 0xFFFFFF;
-    uint32_t tip = COLOR_PRIMARY_DARK & 0xFFFFFF;
-    uint32_t root = COLOR_PRIMARY & 0xFFFFFF;
+    /* Solid flat iconic flame — no gradient */
+    uint32_t color = COLOR_PRIMARY & 0xFFFFFF;
     const float unit = LOGO * 0.80f / 22.0f;
     const float base = LOGO / 2.0f + 10.7f * unit;
-    float pulse = sinf(t * 3.9f);
-    float wide = unit * (1.0f + 0.025f * pulse);
-    float tall = unit * (1.0f - 0.040f * pulse);
+    float pulse = sinf(t * 2.8f);
+    float wide = unit * (1.0f + 0.015f * pulse);
+    float tall = unit * (1.0f - 0.020f * pulse);
     for (int y = 0; y < LOGO; ++y) {
         float v = 22.0f + (y + 0.5f - base) / tall;
         float high = (22.0f - v) / 22.0f;
         high = high < 0 ? 0 : high > 1 ? 1 : high;
-        float sway = high * high * (0.9f * sinf(t * 6.3f - high * 3) +
-                                    0.4f * sinf(t * 11.0f));
-        uint32_t color = mix(root, tip, (int)(high * 230));
+        float sway = high * high * (0.35f * sinf(t * 3.8f - high * 2.0f));
         for (int x = 0; x < LOGO; ++x) {
             float u = 12.0f + (x + 0.5f - LOGO / 2.0f) / wide - sway;
             put_pixel(&rgba[(y * LOGO + x) * 4],

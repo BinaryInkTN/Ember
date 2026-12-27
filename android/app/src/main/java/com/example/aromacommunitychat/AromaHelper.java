@@ -3529,4 +3529,93 @@ public static void capturePhoto(Activity activity, int requestCode) {
             return false;
         }
     }
+
+    private static final String VAULT_KEY_ALIAS = "ember_vault_master_key";
+    private static final int VAULT_GCM_IV_LEN = 12;
+    private static final int VAULT_GCM_TAG_BITS = 128;
+
+    private static javax.crypto.SecretKey getOrCreateVaultKey() throws Exception {
+        java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(VAULT_KEY_ALIAS)) {
+            java.security.KeyStore.Entry entry = ks.getEntry(VAULT_KEY_ALIAS, null);
+            if (entry instanceof java.security.KeyStore.SecretKeyEntry) {
+                return ((java.security.KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            throw new IllegalStateException("Android Keystore AES-GCM requires API 23+");
+        }
+        javax.crypto.KeyGenerator kg = javax.crypto.KeyGenerator.getInstance(
+            android.security.keystore.KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore"
+        );
+        android.security.keystore.KeyGenParameterSpec spec =
+            new android.security.keystore.KeyGenParameterSpec.Builder(
+                VAULT_KEY_ALIAS,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                    | android.security.keystore.KeyProperties.PURPOSE_DECRYPT
+            )
+            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build();
+        kg.init(spec);
+        return kg.generateKey();
+    }
+
+    public static synchronized byte[] vaultWrap(byte[] plain) {
+        if (plain == null || plain.length == 0 || plain.length > 4096) return null;
+        try {
+            javax.crypto.SecretKey key = getOrCreateVaultKey();
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key);
+            byte[] iv = cipher.getIV();
+            if (iv == null || iv.length != VAULT_GCM_IV_LEN) return null;
+            byte[] ct = cipher.doFinal(plain);
+            byte[] out = new byte[VAULT_GCM_IV_LEN + ct.length];
+            System.arraycopy(iv, 0, out, 0, VAULT_GCM_IV_LEN);
+            System.arraycopy(ct, 0, out, VAULT_GCM_IV_LEN, ct.length);
+            return out;
+        } catch (Exception e) {
+            Log.e(TAG, "vaultWrap failed", e);
+            return null;
+        }
+    }
+
+    public static synchronized byte[] vaultUnwrap(byte[] blob) {
+        if (blob == null || blob.length <= VAULT_GCM_IV_LEN || blob.length > 4096) return null;
+        try {
+            java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (!ks.containsAlias(VAULT_KEY_ALIAS)) return null;
+            java.security.KeyStore.Entry entry = ks.getEntry(VAULT_KEY_ALIAS, null);
+            if (!(entry instanceof java.security.KeyStore.SecretKeyEntry)) return null;
+            javax.crypto.SecretKey key = ((java.security.KeyStore.SecretKeyEntry) entry).getSecretKey();
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            javax.crypto.spec.GCMParameterSpec spec = new javax.crypto.spec.GCMParameterSpec(
+                VAULT_GCM_TAG_BITS, blob, 0, VAULT_GCM_IV_LEN
+            );
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key, spec);
+            return cipher.doFinal(blob, VAULT_GCM_IV_LEN, blob.length - VAULT_GCM_IV_LEN);
+        } catch (Exception e) {
+            Log.e(TAG, "vaultUnwrap failed", e);
+            return null;
+        }
+    }
+
+    public static synchronized byte[] vaultReset(byte[] unused) {
+        try {
+            java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(VAULT_KEY_ALIAS)) {
+                ks.deleteEntry(VAULT_KEY_ALIAS);
+            }
+            return new byte[] { 1 };
+        } catch (Exception e) {
+            Log.e(TAG, "vaultReset failed", e);
+            return null;
+        }
+    }
 }

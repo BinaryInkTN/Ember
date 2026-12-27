@@ -173,6 +173,14 @@ static bool on_online_bar_wheel(AromaEvent *event, void *user_data)
     return true;
 }
 
+static const ChatGuild *owned_guild(int id)
+{
+    for (int i = 0; g.backend.ready && i < g.guild_count; ++i)
+        if (g.guilds[i].id == id && g.guilds[i].owner)
+            return &g.guilds[i];
+    return NULL;
+}
+
  void rebuild_channels(void)
 {
     if (!g.channel_list)
@@ -290,10 +298,19 @@ static bool on_online_bar_wheel(AromaEvent *event, void *user_data)
                 snprintf(head, sizeof(head), "%s  %.60s",
                          s_collapsed[i] ? "+" : "-",
                          name[0] ? name : "Rooms");
+                bool can_add = !channel->direct &&
+                               owned_guild(channel->guild_id) != NULL;
                 add_button(g.channel_list, head, 8,
                            s_list_top_offset + row * 72 + head_px,
-                           list_w - 16, 48, on_category_clicked,
-                           (void *)(intptr_t)i, BUTTON_TYPE_TEXT);
+                           list_w - (can_add ? 72 : 16), 48,
+                           on_category_clicked, (void *)(intptr_t)i,
+                           BUTTON_TYPE_TEXT);
+                if (can_add)
+                    add_button(g.channel_list, "+", list_w - 56,
+                               s_list_top_offset + row * 72 + head_px, 48, 48,
+                               on_new_channel_clicked,
+                               (void *)(intptr_t)channel->guild_id,
+                               BUTTON_TYPE_TONAL);
                 head_px += 48;
             }
 
@@ -346,10 +363,25 @@ static bool on_online_bar_wheel(AromaEvent *event, void *user_data)
                                        BUTTON_TYPE_TEXT);
         ++row;
     }
+    int add_h = 0; /* desktop has no server headers, so list the buttons */
+    if (!g.mobile_layout && !g.direct_mode && !query[0]) {
+        for (int i = 0; i < g.guild_count; ++i) {
+            if (!owned_guild(g.guilds[i].id))
+                continue;
+            char label[64];
+            snprintf(label, sizeof(label), "+ Channel in %.18s",
+                     g.guilds[i].name);
+            add_button(g.channel_list, label, 8,
+                       s_list_top_offset + row * 72 + head_px + 8 + add_h,
+                       list_w - 16, 44, on_new_channel_clicked,
+                       (void *)(intptr_t)g.guilds[i].id, BUTTON_TYPE_TONAL);
+            add_h += 52;
+        }
+    }
     aroma_container_set_content_size(g.channel_list,
                                      dp(list_w),
                                      dp(s_list_top_offset + row * 72 + head_px +
-                                        80));
+                                        add_h + 80));
     if (row == 0 && head_px == 0) {
         bool people = g.mobile_layout ? s_chat_filter == 1 : g.direct_mode;
         bool searching = query && query[0];
@@ -767,6 +799,63 @@ static bool normalize_room_name(char *output, size_t output_size,
     g.invite_url[0] = '\0';
     g.invite_url_channel = -1;
     return on_invite_clicked(NULL, NULL);
+}
+
+bool on_new_channel_clicked(AromaNode *node, void *user_data)
+{
+    (void)node;
+    if (!g.new_channel_sheet || !g.new_channel_name)
+        return true;
+    g.new_channel_guild = (int)(intptr_t)user_data;
+    aroma_textbox_set_text(g.new_channel_name, "");
+    aroma_textbox_set_error(g.new_channel_name, false, NULL);
+    open_sheet(g.new_channel_sheet);
+    return true;
+}
+
+bool on_create_channel_submit(AromaNode *node, void *user_data)
+{
+    (void)node;
+    bool voice = (intptr_t)user_data != 0;
+    cJSON *body = cJSON_CreateObject();
+    if (!body || !g.new_channel_name) {
+        cJSON_Delete(body);
+        return true;
+    }
+    cJSON_AddStringToObject(body, "name",
+                            aroma_textbox_get_text(g.new_channel_name));
+    cJSON_AddStringToObject(body, "kind", voice ? "voice" : "text");
+    char path[64];
+    snprintf(path, sizeof(path), "/api/guilds/%d/channels",
+             g.new_channel_guild);
+    cJSON *result = p2p_request(&g.backend, "POST", path, body);
+    cJSON_Delete(body);
+    if (!result) {
+        aroma_textbox_set_error(g.new_channel_name, true, p2p_error(&g.backend));
+        return true;
+    }
+    int id = json_number(result, "id");
+    cJSON_Delete(result);
+    aroma_bottom_sheet_hide(g.new_channel_sheet);
+    if (!backend_load_channels()) {
+        show_backend_error("Channel created, but refresh failed");
+        return true;
+    }
+    for (int i = 0; !voice && i < g.channel_count; ++i) {
+        if (g.channels[i].id != id)
+            continue;
+        g.active_channel = i;
+        g.direct_mode = false;
+        g.pending_attachment_count = 0;
+        update_header();
+        update_composer_placeholder();
+        rebuild_messages();
+        rebuild_members_panel();
+        show_page(CHAT_PAGE_ROOMS);
+    }
+    rebuild_channels();
+    set_status(voice ? "Voice channel added" : "Channel added");
+    return true;
 }
 
  bool on_new_room_clicked(AromaNode *node, void *user_data)

@@ -1,0 +1,111 @@
+add_library(sodium STATIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_aead/aegis128l/aead_aegis128l.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_aead/aegis128l/aegis128l_soft.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_aead/aegis256/aead_aegis256.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_aead/aegis256/aegis256_soft.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_aead/aes256gcm/aead_aes256gcm.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_aead/chacha20poly1305/aead_chacha20poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_aead/xchacha20poly1305/aead_xchacha20poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_auth/crypto_auth.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_auth/hmacsha256/auth_hmacsha256.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_auth/hmacsha512/auth_hmacsha512.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_auth/hmacsha512256/auth_hmacsha512256.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_box/crypto_box.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_box/crypto_box_easy.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_box/crypto_box_seal.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_box/curve25519xsalsa20poly1305/box_curve25519xsalsa20poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_core/ed25519/ref10/ed25519_ref10.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_core/hchacha20/core_hchacha20.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_core/hsalsa20/ref2/core_hsalsa20_ref2.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_core/hsalsa20/core_hsalsa20.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_core/salsa/ref/core_salsa_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_core/softaes/softaes.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_generichash/crypto_generichash.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_generichash/blake2b/generichash_blake2.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_generichash/blake2b/ref/blake2b-compress-ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_generichash/blake2b/ref/blake2b-ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_generichash/blake2b/ref/generichash_blake2b.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_hash/crypto_hash.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_hash/sha256/hash_sha256.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_hash/sha256/cp/hash_sha256_cp.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_hash/sha512/hash_sha512.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_hash/sha512/cp/hash_sha512_cp.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_kdf/blake2b/kdf_blake2b.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_kdf/crypto_kdf.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_kdf/hkdf/kdf_hkdf_sha256.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_kdf/hkdf/kdf_hkdf_sha512.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_kx/crypto_kx.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_onetimeauth/crypto_onetimeauth.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_onetimeauth/poly1305/onetimeauth_poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_onetimeauth/poly1305/donna/poly1305_donna.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/argon2/argon2-core.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/argon2/argon2-encoding.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/argon2/argon2-fill-block-ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/argon2/argon2.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/argon2/blake2b-long.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/argon2/pwhash_argon2i.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/argon2/pwhash_argon2id.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/crypto_pwhash.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_scalarmult/crypto_scalarmult.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_scalarmult/curve25519/ref10/x25519_ref10.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_scalarmult/curve25519/scalarmult_curve25519.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_secretbox/crypto_secretbox.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_secretbox/crypto_secretbox_easy.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_secretbox/xsalsa20poly1305/secretbox_xsalsa20poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_secretstream/xchacha20poly1305/secretstream_xchacha20poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_shorthash/crypto_shorthash.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_shorthash/siphash24/shorthash_siphash24.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_shorthash/siphash24/ref/shorthash_siphash24_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_sign/crypto_sign.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_sign/ed25519/sign_ed25519.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_sign/ed25519/ref10/keypair.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_sign/ed25519/ref10/open.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_sign/ed25519/ref10/sign.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/chacha20/stream_chacha20.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/chacha20/ref/chacha20_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/crypto_stream.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/salsa20/stream_salsa20.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/xsalsa20/stream_xsalsa20.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_verify/verify.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/randombytes/randombytes.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/sodium/codecs.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/sodium/core.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/sodium/runtime.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/sodium/utils.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/sodium/version.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/salsa20/ref/salsa20_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_box/curve25519xchacha20poly1305/box_curve25519xchacha20poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_box/curve25519xchacha20poly1305/box_seal_curve25519xchacha20poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_core/ed25519/core_ed25519.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_core/ed25519/core_ristretto255.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/scryptsalsa208sha256/crypto_scrypt-common.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/scryptsalsa208sha256/scrypt_platform.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/scryptsalsa208sha256/pbkdf2-sha256.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/scryptsalsa208sha256/pwhash_scryptsalsa208sha256.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_pwhash/scryptsalsa208sha256/nosse/pwhash_scryptsalsa208sha256_nosse.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_scalarmult/ed25519/ref10/scalarmult_ed25519_ref10.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_scalarmult/ristretto255/ref10/scalarmult_ristretto255_ref10.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_secretbox/xchacha20poly1305/secretbox_xchacha20poly1305.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_shorthash/siphash24/shorthash_siphashx24.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_shorthash/siphash24/ref/shorthash_siphashx24_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_sign/ed25519/ref10/obsolete.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/salsa2012/ref/stream_salsa2012_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/salsa2012/stream_salsa2012.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/salsa208/ref/stream_salsa208_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/salsa208/stream_salsa208.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/crypto_stream/xchacha20/stream_xchacha20.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/randombytes/sysrandom/randombytes_sysrandom.c
+)
+target_include_directories(sodium PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/libsodium/include/sodium"
+)
+target_compile_definitions(sodium PRIVATE CONFIGURED=1 HAVE_PTHREAD=1)
+target_link_libraries(sodium PUBLIC Threads::Threads)
+if(ANDROID)
+    if(DEFINED ANDROID_PLATFORM_LEVEL AND ANDROID_PLATFORM_LEVEL GREATER_EQUAL 28)
+        target_compile_definitions(sodium PRIVATE HAVE_GETRANDOM=1 HAVE_SYS_RANDOM_H=1)
+    endif()
+elseif(UNIX AND NOT APPLE)
+    target_compile_definitions(sodium PRIVATE HAVE_GETRANDOM=1 HAVE_SYS_RANDOM_H=1)
+endif()

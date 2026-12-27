@@ -73,6 +73,7 @@ int p2p_forward_message(P2PClient *client, int source_channel, int message_id,
 
 
 int p2p_attachment(int channel_id, int message_id, int index, char *out, size_t size);
+int p2p_download_percent(int channel_id, int message_id, int index);
 bool p2p_transfer_progress(int *out_percent, int *out_done_bytes,
                            int *out_total_bytes, bool *out_is_upload);
 
@@ -80,5 +81,12 @@ void p2p_shutdown(P2PClient *client);
 
 
 bool p2p_factory_reset(P2PClient *client);
+
+/* Peer identity fingerprint inspection & explicit user verification. */
+bool p2p_get_peer_id_by_user_id(int user_id, char *out, size_t out_size);
+bool p2p_get_peer_fingerprint(const char *peer_id,
+                              char *out_fp, size_t out_fp_size,
+                              bool *out_verified);
+bool p2p_verify_peer_fingerprint(const char *peer_id, const char *expected_fp);
 
 #endif

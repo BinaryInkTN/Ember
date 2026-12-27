@@ -1105,6 +1105,9 @@ static bool backend_load_friend_user(const cJSON *user, int request_id,
     poll_file();
     poll_forward();
     viewer_poll();
+    if (g.current_page == CHAT_PAGE_ROOMS ||
+        g.current_page == CHAT_PAGE_DIRECT_MESSAGES)
+        poll_message_downloads();
     games_tick();
     poll_voice();
     if (voice_note_full())
@@ -1114,7 +1117,13 @@ static bool backend_load_friend_user(const cJSON *user, int request_id,
         static bool last_up = false;
         int pct = 0, done = 0, total = 0;
         bool is_up = false;
-        if (p2p_transfer_progress(&pct, &done, &total, &is_up)) {
+        bool moving = p2p_transfer_progress(&pct, &done, &total, &is_up);
+        if (g.xfer_bar) {
+            aroma_node_set_hidden(g.xfer_bar, !moving);
+            if (moving)
+                aroma_progressbar_set_progress(g.xfer_bar, pct / 100.0f);
+        }
+        if (moving) {
             if (pct != last_pct || is_up != last_up) {
                 char msg[96];
                 snprintf(msg, sizeof(msg), "%s… %d%% (%d/%d KB)",
@@ -1123,8 +1132,11 @@ static bool backend_load_friend_user(const cJSON *user, int request_id,
                 set_status(msg);
                 last_pct = pct;
                 last_up = is_up;
+                aroma_ui_request_redraw(NULL);
             }
         } else {
+            if (last_pct >= 0)
+                aroma_ui_request_redraw(NULL); /* clears the bar */
             last_pct = -1;
         }
     }

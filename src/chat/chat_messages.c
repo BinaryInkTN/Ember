@@ -581,19 +581,21 @@ static void bubble_lp_cancel(void)
     s_lp_ctx = NULL;
 }
 
+static bool s_lp_fired; /* a long press must not also count as a tap */
 static void bubble_lp_fire(void *user_data)
 {
     (void)user_data;
     MessageActionContext *ctx = s_lp_ctx;
     s_lp_timer = NULL;
     s_lp_ctx = NULL;
-    if (!ctx || ctx->channel_index != g.active_channel)
+    if (!ctx || viewer_is_open() || ctx->channel_index != g.active_channel)
         return;
     if (ctx->channel_index < 0 || ctx->channel_index >= g.channel_count)
         return;
     if (ctx->message_index < 0 ||
         ctx->message_index >= g.channels[ctx->channel_index].message_count)
         return;
+    s_lp_fired = true;
     on_more_actions_clicked(NULL, ctx);
     aroma_ui_request_redraw(NULL);
 }
@@ -606,6 +608,7 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
     if (event->event_type == EVENT_TYPE_MOUSE_CLICK ||
         event->event_type == EVENT_TYPE_TOUCH_DOWN) {
         bubble_lp_cancel();
+        s_lp_fired = false;
         s_lp_ctx = ctx;
         s_lp_x = event->event_type == EVENT_TYPE_TOUCH_DOWN
                      ? event->data.touch.x
@@ -638,6 +641,69 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
     return false;
 }
 
+static struct { int message, index; } s_photo[64];
+static int s_photo_count;
+
+static bool on_photo_clicked(AromaNode *node, void *user_data)
+{
+    (void)node;
+    int n = (int)(intptr_t)user_data;
+    bubble_lp_cancel(); /* the release may never reach the long-press handler */
+    if (!s_lp_fired)
+        viewer_open(s_photo[n].message, s_photo[n].index);
+    s_lp_fired = false;
+    return true;
+}
+
+static void watch_long_press(AromaNode *node, MessageActionContext *ctx)
+{
+    static const int events[] = {
+        EVENT_TYPE_MOUSE_CLICK, EVENT_TYPE_MOUSE_MOVE, EVENT_TYPE_MOUSE_RELEASE,
+        EVENT_TYPE_TOUCH_DOWN, EVENT_TYPE_TOUCH_MOVE, EVENT_TYPE_TOUCH_UP};
+    for (int i = 0; node && i < 6; ++i)
+        aroma_event_subscribe(node->node_id, events[i], on_bubble_event, ctx, 50);
+}
+
+/* Photo tiles still waiting for their file. A download does not change the
+ * message itself, so these are updated here instead of by a list reload. */
+#define WAITING_TILES 64
+static struct {
+    int channel, message, index, shown;
+    AromaNode *label, *bar;
+} s_waiting[WAITING_TILES];
+static int s_waiting_count;
+
+void poll_message_downloads(void)
+{
+    bool arrived = false, redraw = false;
+    for (int i = 0; i < s_waiting_count; ++i) {
+        char path[1024];
+        /* also starts the next queued download */
+        if (p2p_attachment(s_waiting[i].channel, s_waiting[i].message,
+                           s_waiting[i].index, path, sizeof(path)) > 0) {
+            arrived = true;
+            continue;
+        }
+        int pct = p2p_download_percent(s_waiting[i].channel,
+                                       s_waiting[i].message, s_waiting[i].index);
+        if (pct == s_waiting[i].shown)
+            continue;
+        s_waiting[i].shown = pct;
+        char text[24] = "";
+        if (pct >= 0)
+            snprintf(text, sizeof(text), "%d%%", pct);
+        aroma_label_set_text(s_waiting[i].label, text);
+        aroma_node_set_hidden(s_waiting[i].bar, pct < 0);
+        if (pct >= 0)
+            aroma_progressbar_set_progress(s_waiting[i].bar, pct / 100.0f);
+        redraw = true;
+    }
+    if (arrived)
+        rebuild_messages(); /* swaps the placeholder for the photo */
+    if (arrived || redraw)
+        aroma_ui_request_redraw(NULL);
+}
+
  void rebuild_messages(void)
 {
     if (!g.messages)
@@ -664,6 +730,8 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
         ++old_top;
     bubble_lp_cancel();
     s_history.count = 0;
+    s_waiting_count = 0; /* their nodes are removed below */
+    s_photo_count = 0;
     s_typing_bubble_label = NULL;
     forget_voice_nodes();
     aroma_node_remove_all_children(g.messages);
@@ -783,8 +851,12 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
                 if (len > max_line_chars) max_line_chars = len;
             }
         }
-        if (max_line_chars == 0 && message->attachments[0]) max_line_chars = (int)strlen(message->attachments) + 6;
-        if (message->text[0] && message->attachments[0]) {
+        bool has_files = false;
+        for (int a = 0; a < message->attachment_count; ++a)
+            if (a >= PENDING_ATTACHMENT_LIMIT || !((message->image_mask >> a) & 1))
+                has_files = true;
+        if (max_line_chars == 0 && has_files) max_line_chars = (int)strlen(message->attachments) + 6;
+        if (message->text[0] && has_files) {
 
             int len = (int)strlen(message->attachments) + 6;
             if (len > max_line_chars) max_line_chars = len;
@@ -809,7 +881,7 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
         if (message->reply_to_id > 0 && (message->reply_to_name[0] || message->reply_to_text[0]))
             quote_h = 40;
         int attachment_h = 0;
-        if (message->attachments[0]) {
+        if (has_files && message->attachments[0]) {
             char attachment_text[240];
             snprintf(attachment_text, sizeof(attachment_text), "File: %s", message->attachments);
             char alines[3][96];
@@ -821,24 +893,24 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
         for (int i = 0; i < message->attachment_count && i < PENDING_ATTACHMENT_LIMIT; ++i)
             if ((message->image_mask >> i) & 1)
                 photo_idxs[photos++] = i;
-        if (photos > 0 && bubble_w < 248)
-            bubble_w = bubble_max < 248 ? bubble_max : 248;
-        int photo_grid_h = 0;
-        if (photos == 1)
-            photo_grid_h = 186;
-        else if (photos == 2)
-            photo_grid_h = 136;
-        else if (photos == 3)
-            photo_grid_h = 248;
-        else if (photos >= 4)
-            photo_grid_h = 212;
-        int files_h = (message->attachment_count - photos) * 48 + photo_grid_h;
+        int grid_w = bubble_max < 270 ? bubble_max : 270;
+        int cols = photos >= 5 || photos == 3 ? 3 : photos >= 2 ? 2 : 1;
+        int tile_w = (grid_w - (cols - 1) * 3) / cols;
+        int tile_h = photos == 1 ? grid_w * 3 / 4 : tile_w;
+        int grid_h = photos ? ((photos + cols - 1) / cols) * (tile_h + 3) - 3 : 0;
+        int files_h = (message->attachment_count - photos) * 48;
         bool show_join_btn = is_game_msg && game_kind != GAME_NONE &&
                              games_can_join_message(g.active_channel, i);
-        int bubble_h = 16 + quote_h + text_h + attachment_h + voice_h + files_h + 22 +
-                       (message->missed_call ? 48 : 0) +
-                       (show_join_btn ? 48 : 0);
-        if (bubble_h < 44) bubble_h = 44;
+        int body_h = quote_h + text_h + attachment_h + voice_h + files_h +
+                     (message->missed_call ? 48 : 0) + (show_join_btn ? 48 : 0);
+        bool has_card = !photos || body_h > 0;
+        int card_h = 16 + body_h + (photos ? 0 : 22);
+        if (card_h < 44) card_h = 44;
+        int bubble_h = card_h;
+        if (photos) {
+            bubble_h = (has_card ? card_h + 4 : 0) + grid_h + 20;
+            if (!has_card) bubble_w = grid_w;
+        }
 
         int left_x = 10;
         int avatar_space = (!grouped && !own) ? 34 : 0;
@@ -855,19 +927,20 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
         int name_offset = (!grouped && !own) ? 18 : 0;
         uint32_t bubble_color = own ? COLOR_PRIMARY_CONTAINER : COLOR_SURFACE_HIGH;
         uint32_t bubble_text = own ? COLOR_ON_PRIMARY_CONTAINER : COLOR_TEXT;
-        if (!own && p2p_text_mentions(message->text))
+        if (has_card && !own && p2p_text_mentions(message->text))
             add_bubble(row, bubble_x - 2, y + name_offset - 2,
-                     bubble_w + 4, bubble_h + 4, COLOR_PRIMARY, 22.0f);
+                     bubble_w + 4, card_h + 4, COLOR_PRIMARY, 22.0f);
         MessageActionContext *message_context =
             &g.edit_contexts[g.active_channel][i];
         message_context->channel_index = g.active_channel;
         message_context->message_index = i;
-        AromaNode *bubble_node = add_card(row, bubble_x, y + name_offset,
-                                          bubble_w, bubble_h, bubble_color,
-                                          20.0f);
+        AromaNode *bubble_node = has_card
+            ? add_card(row, bubble_x, y + name_offset, bubble_w, card_h,
+                       bubble_color, 20.0f)
+            : NULL;
         if (bubble_node) {
             float rad = 20.0f;
-            float lim = (bubble_w < bubble_h ? bubble_w : bubble_h) / 2.0f;
+            float lim = (bubble_w < card_h ? bubble_w : card_h) / 2.0f;
             if (rad > lim) rad = lim;
 #ifdef __ANDROID__
             rad = aroma_android_dp_to_px_f(rad);
@@ -910,7 +983,7 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
             inner_y += line_count * 22;
         }
 
-        if (message->attachments[0]) {
+        if (has_files && message->attachments[0]) {
             char attachment_text[240];
             snprintf(attachment_text, sizeof(attachment_text), "File: %s", message->attachments);
             char alines[3][96];
@@ -922,83 +995,6 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
             inner_y += a_count * 20;
         }
 
-        if (photos > 0) {
-            int gx = bubble_x + 10;
-            int gy = inner_y;
-            int gw = bubble_w - 20;
-            int gap = 4;
-            int half_w = (gw - gap) / 2;
-            int tiles = photos > 4 ? 4 : photos;
-            for (int p = 0; p < tiles; ++p) {
-                int tx = gx, ty = gy, tw = gw, th = 180;
-                if (photos == 2) {
-                    tw = half_w;
-                    th = 130;
-                    tx = gx + p * (half_w + gap);
-                } else if (photos == 3) {
-                    if (p == 0) {
-                        tw = gw;
-                        th = 140;
-                    } else {
-                        tw = half_w;
-                        th = 100;
-                        tx = gx + (p - 1) * (half_w + gap);
-                        ty = gy + 144;
-                    }
-                } else if (photos >= 4) {
-                    tw = half_w;
-                    th = 100;
-                    tx = gx + (p % 2) * (half_w + gap);
-                    ty = gy + (p / 2) * 104;
-                }
-                char img_path[1024];
-                img_path[0] = '\0';
-                int st = p2p_attachment(channel->id, message->id,
-                                        photo_idxs[p], img_path,
-                                        sizeof(img_path));
-                AromaNode *thumb = NULL;
-                if (st > 0 && img_path[0]) {
-                    thumb = aroma_image_create(row, img_path, tx, ty, tw, th);
-                    if (thumb) {
-                        aroma_image_set_corner_radius(thumb, 12.0f);
-                        aroma_image_set_scale_mode(thumb, AROMA_IMAGE_SCALE_COVER);
-                        aroma_image_set_on_click(thumb, on_view_images,
-                                                 (void *)(intptr_t)message->id);
-                    }
-                }
-                if (!thumb) {
-                    add_card(row, tx, ty, tw, th, COLOR_SURFACE, 12.0f);
-                    add_label(row, AROMA_ICON_PHOTO,
-                              tx + tw / 2 - 10, ty + th / 2 - 16,
-                              LABEL_STYLE_LABEL_LARGE, g.icon_font,
-                              COLOR_MUTED);
-                    int pct = 0, done = 0, total = 0;
-                    bool is_up = false;
-                    if (st == 0 &&
-                        p2p_transfer_progress(&pct, &done, &total, &is_up) &&
-                        !is_up) {
-                        char ptxt[24];
-                        snprintf(ptxt, sizeof(ptxt), "%d%%", pct);
-                        add_label(row, ptxt,
-                                  tx + tw / 2 - 12, ty + th / 2 + 8,
-                                  LABEL_STYLE_LABEL_SMALL, g.small_font,
-                                  COLOR_PRIMARY);
-                    }
-                    add_button(row, "", tx, ty, tw, th,
-                               on_view_images, (void *)(intptr_t)message->id,
-                               BUTTON_TYPE_TEXT);
-                }
-                if (p == 3 && photos > 4) {
-                    char more_txt[16];
-                    snprintf(more_txt, sizeof(more_txt), "+%d", photos - 4);
-                    add_bubble(row, tx + tw / 2 - 22, ty + th / 2 - 14,
-                               44, 28, 0xCC000000u, 14.0f);
-                    add_label(row, more_txt, tx + tw / 2 - 10, ty + th / 2 - 8,
-                              LABEL_STYLE_LABEL_SMALL, g.body_font, 0xFFFFFFFFu);
-                }
-            }
-            inner_y += photo_grid_h;
-        }
         for (int i = 0; i < message->attachment_count && i < 10; ++i) {
             if (message->image_mask & (1u << i)) continue;
             intptr_t key = (intptr_t)message->id * 32 + i * 2;
@@ -1027,6 +1023,77 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
             inner_y += 48;
         }
 
+        int meta_left = bubble_x, meta_right = bubble_x + bubble_w;
+        if (photos) {
+            int gx = own ? g.chat_width - grid_w - 12 : left_x + avatar_space;
+            int gy = y + name_offset + (has_card ? card_h + 4 : 0);
+            float radius = photos == 1 ? 16.0f : 8.0f;
+            for (int p = 0; p < photos; ++p) {
+                /* a short last row hugs the sender's side */
+                int in_row = photos - p / cols * cols;
+                int shift = own && in_row < cols ? (cols - in_row) * (tile_w + 3) : 0;
+                int tx = gx + shift + (p % cols) * (tile_w + 3);
+                int ty = gy + (p / cols) * (tile_h + 3);
+                int slot = -1;
+                if (s_photo_count < 64) {
+                    slot = s_photo_count++;
+                    s_photo[slot].message = message->id;
+                    s_photo[slot].index = photo_idxs[p];
+                }
+                char img_path[1024];
+                img_path[0] = '\0';
+                int st = p2p_attachment(channel->id, message->id, photo_idxs[p],
+                                        img_path, sizeof(img_path));
+                AromaNode *thumb = NULL;
+                if (st > 0 && img_path[0])
+                    thumb = aroma_image_create(row, img_path, tx, ty,
+                                               tile_w, tile_h);
+                if (thumb) {
+                    aroma_image_set_corner_radius(thumb, radius);
+                    aroma_image_set_scale_mode(thumb, AROMA_IMAGE_SCALE_COVER);
+                    /* An image gets no input events by itself: a clear button
+                     * on top takes the tap and the long press. */
+                    if (slot >= 0)
+                        watch_long_press(
+                            add_button(row, "", tx, ty, tile_w, tile_h,
+                                       on_photo_clicked,
+                                       (void *)(intptr_t)slot, BUTTON_TYPE_TEXT),
+                            message_context);
+                    continue;
+                }
+                add_card(row, tx, ty, tile_w, tile_h, COLOR_SURFACE, radius);
+                add_label(row, AROMA_ICON_PHOTO, tx + tile_w / 2 - 10,
+                          ty + tile_h / 2 - 16, LABEL_STYLE_LABEL_LARGE,
+                          g.icon_font, COLOR_MUTED);
+                AromaNode *ptext = add_label(row, "", tx + tile_w / 2 - 12,
+                                             ty + tile_h / 2 + 8,
+                                             LABEL_STYLE_LABEL_SMALL,
+                                             g.small_font, COLOR_PRIMARY);
+                AromaNode *bar = aroma_progressbar_create(
+                    row, tx + 8, ty + tile_h - 14, tile_w - 16, 4,
+                    PROGRESS_TYPE_DETERMINATE);
+                if (bar)
+                    aroma_node_set_hidden(bar, true);
+                if (ptext && bar && s_waiting_count < WAITING_TILES) {
+                    s_waiting[s_waiting_count].channel = channel->id;
+                    s_waiting[s_waiting_count].message = message->id;
+                    s_waiting[s_waiting_count].index = photo_idxs[p];
+                    s_waiting[s_waiting_count].shown = -1;
+                    s_waiting[s_waiting_count].label = ptext;
+                    s_waiting[s_waiting_count].bar = bar;
+                    ++s_waiting_count;
+                }
+                if (slot >= 0)
+                    watch_long_press(
+                        add_button(row, "", tx, ty, tile_w, tile_h,
+                                   on_photo_clicked, (void *)(intptr_t)slot,
+                                   BUTTON_TYPE_TEXT),
+                        message_context);
+            }
+            meta_left = gx;
+            meta_right = gx + grid_w;
+        }
+
         char meta[96];
         snprintf(meta, sizeof(meta), "%s", message->time[0] ? message->time : "");
         if (message->edited && strlen(meta) + 9 < sizeof(meta)) strcat(meta, " edited");
@@ -1039,9 +1106,9 @@ static bool on_bubble_event(AromaEvent *event, void *user_data)
         for (const char *c = meta; *c; ++c)
             meta_chars += ((unsigned char)*c & 0xC0) != 0x80;
         int meta_w = meta_chars * 7 + (own ? tick_w + 4 : 0);
-        int meta_x = bubble_x + bubble_w - meta_w - 12;
-        if (meta_x < bubble_x + 10) meta_x = bubble_x + 10;
-        uint32_t meta_color = own ? COLOR_ON_PRIMARY_CONTAINER : COLOR_MUTED;
+        int meta_x = meta_right - meta_w - 12;
+        if (meta_x < meta_left + 10) meta_x = meta_left + 10;
+        uint32_t meta_color = own && !photos ? COLOR_ON_PRIMARY_CONTAINER : COLOR_MUTED;
         add_label(row, meta, meta_x, y + name_offset + bubble_h - 20,
                   LABEL_STYLE_LABEL_SMALL, g.small_font, meta_color);
         if (own) {

@@ -13,6 +13,20 @@ add_subdirectory("${AROMA_ROOT}/vendors/freetype" freetype_build)
 add_subdirectory("${AROMA_ROOT}/vendors/sqlite3" sqlite3_build)
 add_subdirectory("${AROMA_ROOT}/src" aroma_lib)
 
+find_package(Threads REQUIRED)
+if(NOT TARGET sodium)
+    add_subdirectory(
+        "${CMAKE_CURRENT_LIST_DIR}/../../../../../third_party/libsodium"
+        libsodium_build
+    )
+endif()
+if(NOT TARGET noise-c)
+    add_subdirectory(
+        "${CMAKE_CURRENT_LIST_DIR}/../../../../../third_party/noise-c"
+        noise_build
+    )
+endif()
+
 
 set(ANDROID_GLUE_DIR ${ANDROID_NDK}/sources/android/native_app_glue)
 set(ANDROID_GLUE_SRC ${ANDROID_GLUE_DIR}/android_native_app_glue.c)
@@ -96,6 +110,7 @@ add_library(aroma_app SHARED
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/net/p2p.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/net/nat.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/crypto/e2ee.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/crypto/vault.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/storage/local_db.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/qr/qr_scan.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/qr/qr_code.c"
@@ -124,6 +139,8 @@ target_include_directories(aroma_app PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/voice"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/net"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/crypto"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../../../third_party/libsodium/src/libsodium/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../../../third_party/noise-c/include"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/storage"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/qr"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/platform"
@@ -144,6 +161,8 @@ target_link_libraries(aroma_app PRIVATE
     opus
     speexdsp
     rnnoise
+    sodium
+    noise-c
     OpenSLES
     dl
     m

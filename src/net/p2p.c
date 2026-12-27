@@ -4,6 +4,7 @@
 #include "nat.h"
 #include "local_db.h"
 #include "e2ee.h"
+#include "vault.h"
 #include "webrtc_engine.h"
 
 #include <ctype.h>
@@ -28,6 +29,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -44,9 +46,24 @@
 #define P2P_TCP_PORT 4319
 #define P2P_MAX_PEERS 64
 #define P2P_MAX_CONNS 64
+#define P2P_MAX_UNAUTH_CONNS 16
+#define P2P_MAX_CONNS_PER_IP 8
+#define P2P_MAX_CONNS_LOOPBACK 32
 #define P2P_MAX_PENDING_SIGNALS 128
 #define P2P_MAX_INCOMING_SIGNALS 256
-#define P2P_LINE_LIMIT (4 * 1024 * 1024)
+#define P2P_LINE_LIMIT (2 * 1024 * 1024)
+#define P2P_OUTBUF_LIMIT (8 * 1024 * 1024)
+#define P2P_GLOBAL_MEM_LIMIT (64 * 1024 * 1024)
+#define P2P_ACCEPT_BUDGET_PER_TICK 16
+#define P2P_ACCEPT_WINDOW_SECS 10
+#define P2P_MAX_ACCEPTS_PER_WINDOW 32
+#define P2P_MAX_MSGS_PER_SEC 120
+#define P2P_MAX_UNAUTH_MSGS_PER_SEC 10
+#define P2P_CONNECT_TIMEOUT 20
+#define P2P_HANDSHAKE_TIMEOUT 25
+#define P2P_ONION_HANDSHAKE_TIMEOUT 120
+#define P2P_NOISE_MAX_AGE_SECS 86400
+#define P2P_RECV_BUDGET_PER_TICK 8
 #define P2P_SIGNAL_LIMIT (1024 * 1024)
 #define P2P_PEER_TIMEOUT 30
 #define LEGACY_GUILD_ID 1
@@ -96,11 +113,17 @@ typedef struct P2PConn {
     size_t outoff;
     time_t last_activity;
     time_t opened_at, last_recv, last_ping;
+    time_t msg_window_start;
+    int msg_window_count;
     int grants[64];
     int grant_count;
     char host[80];
     bool e2ee_ready;
+    bool noise_started;
+    int noise_step;
+    time_t noise_established_at;
     uint8_t e2ee_key[E2EE_KEY_LEN];
+    E2EENoiseSession noise;
 } P2PConn;
 
 typedef struct P2PPendingSignal {
@@ -146,6 +169,9 @@ static bool g_self_voice_video = false;
 
 static P2PPeer g_peers[P2P_MAX_PEERS];
 static P2PConn g_conns[P2P_MAX_CONNS];
+static size_t g_total_conn_mem = 0;
+static time_t g_accept_window_start = 0;
+static int g_accept_window_count = 0;
 static P2PPendingSignal g_pending_signals[P2P_MAX_PENDING_SIGNALS];
 static char *g_incoming_signals[P2P_MAX_INCOMING_SIGNALS];
 static int g_incoming_signal_head = 0;
@@ -206,30 +232,23 @@ static void random_hex(char *out, size_t out_size, int bytes)
     static const char hex[] = "0123456789abcdef";
     if (!out || out_size == 0)
         return;
+    out[0] = '\0';
+    if (bytes <= 0)
+        return;
+    if (bytes > 128)
+        bytes = 128;
+    uint8_t rnd[128];
+    if (!e2ee_random_bytes(rnd, (size_t)bytes)) {
+        p2p_log("CSPRNG failure while generating random hex");
+        return;
+    }
     size_t used = 0;
-#ifdef _WIN32
-    unsigned char rnd[80];
-    if (bytes > (int)sizeof(rnd))
-        bytes = (int)sizeof(rnd);
-    bool have_rnd = bytes > 0 && ember_random_bytes(rnd, (size_t)bytes);
     for (int i = 0; i < bytes && used + 2 < out_size; ++i) {
-        unsigned v = have_rnd ? (unsigned)rnd[i]
-                              : (unsigned)(random_u64() & 0xff);
-        out[used++] = hex[v >> 4];
-        out[used++] = hex[v & 0x0f];
+        out[used++] = hex[rnd[i] >> 4];
+        out[used++] = hex[rnd[i] & 0x0f];
     }
-#else
-    FILE *source = fopen("/dev/urandom", "rb");
-    for (int i = 0; i < bytes && used + 2 < out_size; ++i) {
-        int c = source ? fgetc(source) : EOF;
-        unsigned v = c != EOF ? (unsigned)c : (unsigned)(random_u64() & 0xff);
-        out[used++] = hex[v >> 4];
-        out[used++] = hex[v & 0x0f];
-    }
-    if (source)
-        fclose(source);
-#endif
     out[used] = '\0';
+    e2ee_secure_zero(rnd, sizeof(rnd));
 }
 
 static void now_iso(char *out, size_t out_size)
@@ -346,31 +365,80 @@ static void ensure_e2ee_keypair(void)
     if (g_e2ee_init)
         return;
     bool loaded = false;
-    if (g_identity) {
-        const char *priv_b64 = jstr(g_identity, "e2eePriv", "");
-        const char *pub_b64 = jstr(g_identity, "e2eePub", "");
-        if (priv_b64[0] && pub_b64[0]) {
-            uint8_t tmp_priv[E2EE_KEY_LEN + 4];
-            uint8_t tmp_pub[E2EE_KEY_LEN + 4];
-            if (e2ee_base64_decode(priv_b64, tmp_priv, sizeof(tmp_priv)) == E2EE_KEY_LEN &&
-                e2ee_base64_decode(pub_b64, tmp_pub, sizeof(tmp_pub)) == E2EE_KEY_LEN) {
-                memcpy(g_e2ee_priv, tmp_priv, E2EE_KEY_LEN);
-                memcpy(g_e2ee_pub, tmp_pub, E2EE_KEY_LEN);
-                copy_text(g_e2ee_pub_b64, sizeof(g_e2ee_pub_b64), pub_b64);
+
+    /* 1. Load static X25519 identity key from OS-protected vault. */
+    if (g_data_dir[0] && vault_is_ready()) {
+        uint8_t *priv_blob = NULL;
+        size_t priv_len = 0;
+        int rc = vault_load_private(g_data_dir, "identity.key",
+                                    "identity:x25519:v1",
+                                    &priv_blob, &priv_len);
+        if (rc == 1 && priv_blob && priv_len == E2EE_KEY_LEN) {
+            uint8_t derived_pub[E2EE_KEY_LEN];
+            if (e2ee_x25519_public_from_private(derived_pub, priv_blob)) {
+                memcpy(g_e2ee_priv, priv_blob, E2EE_KEY_LEN);
+                memcpy(g_e2ee_pub, derived_pub, E2EE_KEY_LEN);
+                e2ee_base64_encode(g_e2ee_pub, E2EE_KEY_LEN,
+                                   g_e2ee_pub_b64, sizeof(g_e2ee_pub_b64));
                 loaded = true;
             }
         }
-    }
-    if (!loaded) {
-        e2ee_x25519_keypair(g_e2ee_priv, g_e2ee_pub);
-        char priv_b64[64];
-        e2ee_base64_encode(g_e2ee_priv, E2EE_KEY_LEN, priv_b64, sizeof(priv_b64));
-        e2ee_base64_encode(g_e2ee_pub, E2EE_KEY_LEN, g_e2ee_pub_b64, sizeof(g_e2ee_pub_b64));
-        if (g_identity) {
-            jset_str(g_identity, "e2eePriv", priv_b64);
-            jset_str(g_identity, "e2eePub", g_e2ee_pub_b64);
-            g_identity_dirty = true;
+        if (priv_blob) {
+            e2ee_secure_zero(priv_blob, priv_len);
+            free(priv_blob);
         }
+    }
+
+    /* 2. Migrate any legacy plaintext e2eePriv out of g_identity JSON. */
+    if (!loaded && g_identity) {
+        const char *priv_b64 = jstr(g_identity, "e2eePriv", "");
+        if (priv_b64[0]) {
+            uint8_t tmp_priv[E2EE_KEY_LEN + 4];
+            if (e2ee_base64_decode(priv_b64, tmp_priv, sizeof(tmp_priv)) ==
+                E2EE_KEY_LEN) {
+                uint8_t derived_pub[E2EE_KEY_LEN];
+                if (e2ee_x25519_public_from_private(derived_pub, tmp_priv)) {
+                    memcpy(g_e2ee_priv, tmp_priv, E2EE_KEY_LEN);
+                    memcpy(g_e2ee_pub, derived_pub, E2EE_KEY_LEN);
+                    e2ee_base64_encode(g_e2ee_pub, E2EE_KEY_LEN,
+                                       g_e2ee_pub_b64, sizeof(g_e2ee_pub_b64));
+                    if (g_data_dir[0] && vault_is_ready()) {
+                        (void)vault_save_private(g_data_dir, "identity.key",
+                                                 g_e2ee_priv, E2EE_KEY_LEN,
+                                                 "identity:x25519:v1");
+                    }
+                    loaded = true;
+                }
+            }
+            e2ee_secure_zero(tmp_priv, sizeof(tmp_priv));
+        }
+    }
+
+    /* Always scrub plaintext private key from g_identity JSON. */
+    if (g_identity && cJSON_GetObjectItemCaseSensitive(g_identity, "e2eePriv")) {
+        cJSON_DeleteItemFromObjectCaseSensitive(g_identity, "e2eePriv");
+        g_identity_dirty = true;
+    }
+
+    /* 3. Generate a fresh static keypair if none existed (fail closed on RNG error). */
+    if (!loaded) {
+        if (!e2ee_x25519_keypair(g_e2ee_priv, g_e2ee_pub)) {
+            p2p_log("FATAL: CSPRNG failure generating E2EE identity keypair");
+            return;
+        }
+        e2ee_base64_encode(g_e2ee_pub, E2EE_KEY_LEN,
+                           g_e2ee_pub_b64, sizeof(g_e2ee_pub_b64));
+        if (g_data_dir[0] && vault_is_ready()) {
+            if (vault_save_private(g_data_dir, "identity.key",
+                                   g_e2ee_priv, E2EE_KEY_LEN,
+                                   "identity:x25519:v1") != 1) {
+                p2p_log("WARNING: failed to persist identity key in vault");
+            }
+        }
+    }
+    if (g_identity) {
+        jset_str(g_identity, "e2eePub", g_e2ee_pub_b64);
+        g_identity_dirty = true;
     }
     g_e2ee_init = true;
 }
@@ -682,9 +750,8 @@ static bool save_store_now(void)
 #if defined(__EMSCRIPTEN__)
     bool ok = storage_save("conversations", text, strlen(text));
 #else
-    bool ok = local_db_available()
-                  ? local_db_save_store(text, strlen(text))
-                  : storage_save("conversations", text, strlen(text));
+    /* Never silently fall back to plaintext JSON storage. */
+    bool ok = local_db_available() && local_db_save_store(text, strlen(text));
 #endif
     if (ok)
         g_store_dirty = false;
@@ -847,9 +914,8 @@ static bool save_identity(void)
 #if defined(__EMSCRIPTEN__)
     bool ok = storage_save("identity", text, strlen(text));
 #else
-    bool ok = local_db_available()
-                  ? local_db_save_identity(text, strlen(text))
-                  : storage_save("identity", text, strlen(text));
+    /* Never silently fall back to plaintext JSON storage. */
+    bool ok = local_db_available() && local_db_save_identity(text, strlen(text));
 #endif
     if (ok)
         g_identity_dirty = false;
@@ -979,13 +1045,18 @@ static void load_local_state(void)
         return;
     resolve_data_dir();
 #if !defined(__EMSCRIPTEN__)
-    char db_error[160] = "";
+    char db_error[384] = "";
     if (!local_db_open(g_data_dir, db_error, sizeof(db_error))) {
-        char message[220];
+        char message[440];
         snprintf(message, sizeof(message),
-                 "Local database unavailable, using legacy files: %s",
-                 db_error[0] ? db_error : "unknown error");
+                 "Encrypted local database unavailable: %s",
+                 db_error[0] ? db_error : "OS keystore unavailable");
         p2p_log(message);
+        /* Fail closed: do NOT fall back to plaintext conversations.json or
+         * overwrite existing encrypted data. */
+        if (!g_store)
+            g_store = create_default_store();
+        return;
     }
 #endif
 
@@ -1001,8 +1072,6 @@ static void load_local_state(void)
             raw = storage_load("conversations", &len);
             store_migrated = raw != NULL;
         }
-    } else {
-        raw = storage_load("conversations", &len);
     }
 #endif
     if (raw) {
@@ -1941,8 +2010,18 @@ static void conn_close(P2PConn *conn)
     char gone[64] = "";
     if (conn->hello_received)
         copy_text(gone, sizeof(gone), conn->peer_id);
+    if (conn->incap <= g_total_conn_mem)
+        g_total_conn_mem -= conn->incap;
+    else
+        g_total_conn_mem = 0;
+    if (conn->outcap <= g_total_conn_mem)
+        g_total_conn_mem -= conn->outcap;
+    else
+        g_total_conn_mem = 0;
     free(conn->inbuf);
     free(conn->outbuf);
+    e2ee_noise_free(&conn->noise);
+    e2ee_secure_zero(conn->e2ee_key, sizeof(conn->e2ee_key));
     memset(conn, 0, sizeof(*conn));
     conn->fd = -1;
     P2PPeer *peer = gone[0] && !conn_find_by_peer(gone) ? peer_find_by_id(gone) : NULL;
@@ -1955,6 +2034,26 @@ static void conn_close(P2PConn *conn)
 
 static P2PConn *conn_alloc(int fd, const char *ip, int port, bool initiated)
 {
+    int unauth_count = 0;
+    int ip_count = 0;
+    bool is_loopback = ip && (strcmp(ip, "127.0.0.1") == 0 ||
+                              strcmp(ip, "::1") == 0 ||
+                              strcmp(ip, "localhost") == 0);
+    for (int i = 0; i < P2P_MAX_CONNS; ++i) {
+        if (!g_conns[i].used)
+            continue;
+        if (!g_conns[i].hello_received && !g_conns[i].e2ee_ready)
+            unauth_count++;
+        if (ip && ip[0] && strcmp(g_conns[i].ip, ip) == 0)
+            ip_count++;
+    }
+    if (!initiated && unauth_count >= P2P_MAX_UNAUTH_CONNS)
+        return NULL;
+    if (!initiated && ip && ip[0]) {
+        int limit = is_loopback ? P2P_MAX_CONNS_LOOPBACK : P2P_MAX_CONNS_PER_IP;
+        if (ip_count >= limit)
+            return NULL;
+    }
     P2PConn *conn = NULL;
     for (int i = 0; i < P2P_MAX_CONNS; ++i) {
         if (!g_conns[i].used) {
@@ -1975,6 +2074,15 @@ static P2PConn *conn_alloc(int fd, const char *ip, int port, bool initiated)
     return conn;
 }
 
+static bool conn_can_grow_global_mem(size_t old_cap, size_t new_cap)
+{
+    if (new_cap <= old_cap)
+        return true;
+    size_t delta = new_cap - old_cap;
+    return g_total_conn_mem <= P2P_GLOBAL_MEM_LIMIT &&
+           delta <= P2P_GLOBAL_MEM_LIMIT - g_total_conn_mem;
+}
+
 static bool conn_append(P2PConn *conn, const char *data, size_t len)
 {
     if (!conn || !conn->used || !data || len == 0)
@@ -1984,15 +2092,24 @@ static bool conn_append(P2PConn *conn, const char *data, size_t len)
         memmove(conn->outbuf, conn->outbuf + conn->outoff, conn->outlen);
         conn->outoff = 0;
     }
-    if (conn->outlen + len > P2P_LINE_LIMIT * 16)
+    if (len > P2P_OUTBUF_LIMIT || conn->outlen > P2P_OUTBUF_LIMIT - len)
         return false;
     if (conn->outlen + len + 1 > conn->outcap) {
+        size_t need = conn->outlen + len + 1;
         size_t cap = conn->outcap ? conn->outcap : 4096;
-        while (cap < conn->outlen + len + 1)
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) {
+                cap = need;
+                break;
+            }
             cap *= 2;
+        }
+        if (!conn_can_grow_global_mem(conn->outcap, cap))
+            return false;
         char *grown = realloc(conn->outbuf, cap);
         if (!grown)
             return false;
+        g_total_conn_mem += (cap - conn->outcap);
         conn->outbuf = grown;
         conn->outcap = cap;
     }
@@ -2170,15 +2287,7 @@ static void dial_servers(void)
 
 static bool random_bytes(unsigned char *out, size_t n)
 {
-#ifdef _WIN32
-    return ember_random_bytes(out, n);
-#else
-    FILE *f = fopen("/dev/urandom", "rb");
-    bool ok = f && fread(out, 1, n, f) == n;
-    if (f)
-        fclose(f);
-    return ok;
-#endif
+    return e2ee_random_bytes(out, n);
 }
 
 
@@ -2229,63 +2338,219 @@ static cJSON *server_join(P2PClient *client, const char *payload)
 
 static bool is_friend(int user_id);
 
-static bool conn_send_json(P2PConn *conn, const cJSON *obj)
+static bool conn_send_raw_json(P2PConn *conn, const cJSON *obj)
 {
     if (!conn || !conn->used || !obj)
         return false;
-    int server = msg_guild_id(obj);
-    if (server != 0 && (server < 0 || !conn_granted(conn, server)))
-        return false;
-    const char *msg_type = jstr(obj, "type", "");
     char *text = cJSON_PrintUnformatted(obj);
     if (!text)
         return false;
     size_t len = strlen(text);
-    if (conn->e2ee_ready && strcmp(msg_type, "hello") != 0 &&
-        strcmp(msg_type, "e2ee") != 0) {
-        char nonce_b64[32];
-        size_t ct_cap = ((len + E2EE_TAG_LEN + 2) / 3) * 4 + 16;
-        char *ct_b64 = malloc(ct_cap);
-        if (ct_b64 &&
-            e2ee_encrypt_text(conn->e2ee_key, text, nonce_b64,
-                              sizeof(nonce_b64), ct_b64, ct_cap)) {
-            cJSON *env = cJSON_CreateObject();
-            if (env) {
-                cJSON_AddStringToObject(env, "type", "e2ee");
-                cJSON_AddNumberToObject(env, "v", 1);
-                cJSON_AddStringToObject(env, "n", nonce_b64);
-                cJSON_AddStringToObject(env, "c", ct_b64);
-                char *wrapped = cJSON_PrintUnformatted(env);
-                cJSON_Delete(env);
-                if (wrapped) {
-                    size_t wlen = strlen(wrapped);
-                    bool ok = false;
-                    if (wlen <= P2P_LINE_LIMIT) {
-                        ok = conn_append(conn, wrapped, wlen) &&
-                             conn_append(conn, "\n", 1);
-                        if (ok)
-                            ok = conn_flush(conn);
-                    }
-                    cJSON_free(wrapped);
-                    free(ct_b64);
-                    cJSON_free(text);
-                    return ok;
-                }
-            }
-        }
-        free(ct_b64);
-    }
     bool ok = false;
     if (len <= P2P_LINE_LIMIT) {
-        text[len] = '\n';
-        ok = conn_append(conn, text, len + 1);
-        cJSON_free(text);
+        ok = conn_append(conn, text, len) && conn_append(conn, "\n", 1);
         if (ok)
             ok = conn_flush(conn);
-        return ok;
     }
     cJSON_free(text);
-    return false;
+    return ok;
+}
+
+static bool conn_send_json(P2PConn *conn, const cJSON *obj)
+{
+    if (!conn || !conn->used || !obj)
+        return false;
+    const char *msg_type = jstr(obj, "type", "");
+    if (strcmp(msg_type, "noise") == 0)
+        return conn_send_raw_json(conn, obj);
+    /* Fail closed: never send application or hello traffic unencrypted. */
+    if (!conn->e2ee_ready || !e2ee_noise_is_ready(&conn->noise))
+        return false;
+    bool needs_rekey = e2ee_noise_needs_rekey(&conn->noise) ||
+                       (conn->noise_established_at > 0 &&
+                        time(NULL) - conn->noise_established_at >= P2P_NOISE_MAX_AGE_SECS);
+    if (needs_rekey && strcmp(msg_type, "noise_rekey") != 0) {
+        p2p_log("Noise session reached rekey threshold; signaling peer and rotating");
+        cJSON *rk = cJSON_CreateObject();
+        if (rk) {
+            cJSON_AddStringToObject(rk, "type", "noise_rekey");
+            (void)conn_send_json(conn, rk);
+            cJSON_Delete(rk);
+        }
+        conn_close(conn);
+        return false;
+    }
+    int server = msg_guild_id(obj);
+    if (server != 0 && (server < 0 || !conn_granted(conn, server)))
+        return false;
+    char *text = cJSON_PrintUnformatted(obj);
+    if (!text)
+        return false;
+    size_t len = strlen(text);
+    if (len > P2P_LINE_LIMIT || len > SIZE_MAX - E2EE_TAG_LEN) {
+        e2ee_secure_zero(text, len);
+        cJSON_free(text);
+        return false;
+    }
+    size_t ct_cap = len + E2EE_TAG_LEN;
+    uint8_t *ct = malloc(ct_cap);
+    size_t b64_cap = ((ct_cap + 2) / 3) * 4 + 1;
+    char *ct_b64 = malloc(b64_cap);
+    size_t ct_len = 0;
+    bool ok = false;
+    if (ct && ct_b64 &&
+        e2ee_noise_encrypt(&conn->noise, (const uint8_t *)text, len,
+                           ct, ct_cap, &ct_len) &&
+        e2ee_base64_encode(ct, ct_len, ct_b64, b64_cap) > 0) {
+        cJSON *env = cJSON_CreateObject();
+        if (env) {
+            cJSON_AddStringToObject(env, "type", "e2ee");
+            cJSON_AddNumberToObject(env, "v", 2);
+            cJSON_AddStringToObject(env, "c", ct_b64);
+            ok = conn_send_raw_json(conn, env);
+            cJSON_Delete(env);
+        }
+    }
+    e2ee_secure_zero(text, len);
+    cJSON_free(text);
+    if (ct) {
+        e2ee_secure_zero(ct, ct_cap);
+        free(ct);
+    }
+    free(ct_b64);
+    if (!ok)
+        conn_close(conn);
+    return ok;
+}
+
+static bool conn_send_noise_step(P2PConn *conn, int step,
+                                 const uint8_t *data, size_t len)
+{
+    size_t b64_cap = ((len + 2) / 3) * 4 + 1;
+    char *b64 = malloc(b64_cap);
+    if (!b64)
+        return false;
+    if (e2ee_base64_encode(data, len, b64, b64_cap) == 0) {
+        free(b64);
+        return false;
+    }
+    cJSON *msg = cJSON_CreateObject();
+    if (!msg) {
+        free(b64);
+        return false;
+    }
+    cJSON_AddStringToObject(msg, "type", "noise");
+    cJSON_AddNumberToObject(msg, "step", step);
+    cJSON_AddStringToObject(msg, "data", b64);
+    bool ok = conn_send_raw_json(conn, msg);
+    cJSON_Delete(msg);
+    free(b64);
+    return ok;
+}
+
+static void conn_send_hello(P2PConn *conn);
+
+static void conn_start_noise(P2PConn *conn)
+{
+    if (!conn || !conn->used || conn->noise_started)
+        return;
+    ensure_e2ee_keypair();
+    if (!g_e2ee_init) {
+        p2p_log("Closing connection: local identity key unavailable");
+        conn_close(conn);
+        return;
+    }
+    static const uint8_t prologue[] = "ember-noise-xx-v1";
+    if (!e2ee_noise_init(&conn->noise, conn->initiated_by_us, g_e2ee_priv,
+                         prologue, sizeof(prologue) - 1)) {
+        p2p_log("Noise handshake init failed");
+        conn_close(conn);
+        return;
+    }
+    conn->noise_started = true;
+    if (conn->initiated_by_us) {
+        uint8_t out[1024];
+        size_t out_len = 0;
+        if (!e2ee_noise_write_msg(&conn->noise, NULL, 0,
+                                  out, sizeof(out), &out_len) ||
+            !conn_send_noise_step(conn, 1, out, out_len)) {
+            e2ee_secure_zero(out, sizeof(out));
+            conn_close(conn);
+            return;
+        }
+        e2ee_secure_zero(out, sizeof(out));
+    }
+}
+
+static void handle_noise_handshake(P2PConn *conn, cJSON *root)
+{
+    if (!conn || !conn->used || conn->e2ee_ready)
+        return;
+    if (!conn->noise_started)
+        conn_start_noise(conn);
+    if (!conn->used || !conn->noise_started)
+        return;
+    int step = json_int(root, "step", 0);
+    int expected_step = conn->initiated_by_us ? 2 : (conn->noise_step == 0 ? 1 : 3);
+    if (step != expected_step) {
+        p2p_log("SECURITY: out-of-order Noise handshake step; closing connection");
+        conn_close(conn);
+        return;
+    }
+    const char *data_b64 = jstr(root, "data", "");
+    if (!data_b64[0] || strlen(data_b64) > 8192) {
+        conn_close(conn);
+        return;
+    }
+    uint8_t in[6144];
+    int in_len = e2ee_base64_decode(data_b64, in, sizeof(in));
+    int min_len = (step == 1) ? 32 : (step == 2) ? 96 : 64;
+    if (in_len < min_len) {
+        e2ee_secure_zero(in, sizeof(in));
+        conn_close(conn);
+        return;
+    }
+    if (e2ee_noise_action(&conn->noise) != E2EE_NOISE_READ) {
+        e2ee_secure_zero(in, sizeof(in));
+        conn_close(conn);
+        return;
+    }
+    bool ok = e2ee_noise_read_msg(&conn->noise, in, (size_t)in_len, NULL, 0, NULL);
+    e2ee_secure_zero(in, sizeof(in));
+    if (!ok) {
+        p2p_log("Noise handshake authentication failed; closing connection");
+        conn_close(conn);
+        return;
+    }
+    conn->noise_step = step;
+    E2EENoiseAction next = e2ee_noise_action(&conn->noise);
+    if (next == E2EE_NOISE_WRITE) {
+        uint8_t out[1024];
+        size_t out_len = 0;
+        int out_step = conn->initiated_by_us ? 3 : 2;
+        if (!e2ee_noise_write_msg(&conn->noise, NULL, 0,
+                                  out, sizeof(out), &out_len) ||
+            !conn_send_noise_step(conn, out_step, out, out_len)) {
+            e2ee_secure_zero(out, sizeof(out));
+            conn_close(conn);
+            return;
+        }
+        e2ee_secure_zero(out, sizeof(out));
+        next = e2ee_noise_action(&conn->noise);
+    }
+    if (next == E2EE_NOISE_SPLIT) {
+        if (!e2ee_noise_split(&conn->noise)) {
+            p2p_log("Noise handshake split failed; closing connection");
+            conn_close(conn);
+            return;
+        }
+        conn->e2ee_ready = true;
+        conn->noise_established_at = time(NULL);
+        conn->last_activity = conn->last_recv = conn->noise_established_at;
+        conn_send_hello(conn);
+    } else if (next == E2EE_NOISE_FAILED) {
+        conn_close(conn);
+    }
 }
 
 static cJSON *make_hello_message(void)
@@ -2394,7 +2659,7 @@ static P2PConn *conn_start_outgoing(P2PPeer *peer)
         return NULL;
     }
     conn->connecting = false;
-    conn_send_hello(conn);
+    conn_start_noise(conn);
     return conn;
 #endif
 }
@@ -2419,7 +2684,7 @@ static P2PConn *conn_start_outgoing_address(const char *host, int port)
         return NULL;
     }
     conn->connecting = false;
-    conn_send_hello(conn);
+    conn_start_noise(conn);
     return conn;
 #endif
 }
@@ -2823,32 +3088,19 @@ static cJSON *dm_ensure(const char *peer_id, int peer_user_id,
     return dm;
 }
 
-static cJSON *dm_ensure_from_meta(const cJSON *meta, const char *fallback_peer_id,
-                                  int fallback_user_id)
+static cJSON *dm_ensure_from_meta(const cJSON *meta, const char *peer_id,
+                                  int user_id)
 {
-
-    int id = meta && cJSON_IsObject(meta) ? json_int(meta, "id", 0) : 0;
-    cJSON *dm = id > 0 ? dm_find(id) : NULL;
-    if (dm && strcmp(jstr(dm, "peerPeerId", ""),
-                     fallback_peer_id ? fallback_peer_id : "") != 0 &&
-        json_int(dm, "peerUserId", 0) != fallback_user_id)
-        dm = NULL;
-    if (!dm && fallback_peer_id && fallback_peer_id[0])
-        dm = dm_find_by_peer(fallback_peer_id);
-    if (!dm && fallback_user_id > 0)
-        dm = dm_find_by_user_id(fallback_user_id);
-    P2PPeer *peer = fallback_peer_id ? peer_find_by_id(fallback_peer_id) : NULL;
-    const char *name = peer && peer->display_name[0] ? peer->display_name
-                                                     : "Peer";
-    const char *username = peer ? peer->username : "";
-    if (!dm && fallback_peer_id && fallback_peer_id[0] && fallback_user_id > 0)
-        dm = dm_ensure(fallback_peer_id, fallback_user_id, name, username);
-    if (!dm)
+    (void)meta; /* the id is derived from both peer ids, never taken remotely */
+    if (!peer_id || !peer_id[0] || user_id < 1)
         return NULL;
-    if (id > 0 && json_int(dm, "id", 0) != id)
-        jset_int(dm, "id", id);
-    g_store_dirty = true;
-    return dm;
+    P2PPeer *peer = peer_find_by_id(peer_id);
+    const char *name = peer && peer->display_name[0] ? peer->display_name : "";
+    const char *username = peer ? peer->username : "";
+    cJSON *dm = dm_find_by_peer(peer_id);
+    if (dm && json_int(dm, "peerUserId", 0) == user_id)
+        return dm;
+    return dm_ensure(peer_id, user_id, name, username);
 }
 
 static cJSON *guild_ensure_from_meta(const cJSON *meta, int fallback_id)
@@ -2857,6 +3109,10 @@ static cJSON *guild_ensure_from_meta(const cJSON *meta, int fallback_id)
     if (id < 1)
         return NULL;
     cJSON *guild = guild_find(id);
+    /* There is no edit feature, so later changes from members are ignored;
+     * only a new or placeholder entry takes remote details. */
+    bool fill = !guild || !strcmp(jstr(guild, "name", ""), "Joining server") ||
+                !strcmp(jstr(guild, "name", ""), "Server");
     if (!guild) {
         guild = cJSON_CreateObject();
         if (!guild)
@@ -2874,7 +3130,7 @@ static cJSON *guild_ensure_from_meta(const cJSON *meta, int fallback_id)
         if (guilds)
             cJSON_AddItemToArray(guilds, guild);
     }
-    if (meta) {
+    if (meta && fill) {
         if (jstr(meta, "name", "")[0])
             jset_str(guild, "name", jstr(meta, "name", ""));
         if (cJSON_GetObjectItemCaseSensitive(meta, "description"))
@@ -2902,6 +3158,7 @@ static cJSON *channel_ensure_from_meta(cJSON *guild, const cJSON *meta,
         return NULL;
     cJSON *channels = ensure_array(guild, "channels");
     cJSON *channel = guild_channel_find(guild, id);
+    bool fill = !channel || !strcmp(jstr(channel, "name", ""), "channel");
     if (!channel) {
         channel = cJSON_CreateObject();
         if (!channel)
@@ -2919,7 +3176,7 @@ static cJSON *channel_ensure_from_meta(cJSON *guild, const cJSON *meta,
         if (channels)
             cJSON_AddItemToArray(channels, channel);
     }
-    if (meta) {
+    if (meta && fill) {
         if (jstr(meta, "name", "")[0])
             jset_str(channel, "name", jstr(meta, "name", "channel"));
         if (cJSON_GetObjectItemCaseSensitive(meta, "topic"))
@@ -3119,6 +3376,15 @@ static cJSON *friend_entry_find(cJSON *array, int user_id)
     return NULL;
 }
 
+static cJSON *request_find_user(cJSON *array, int user_id)
+{
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, array)
+        if (json_int(cJSON_GetObjectItemCaseSensitive(item, "user"), "id", 0) == user_id)
+            return item;
+    return NULL;
+}
+
 static cJSON *request_find(cJSON *array, int request_id)
 {
     if (!cJSON_IsArray(array))
@@ -3274,6 +3540,62 @@ bool p2p_take_mention(int *channel_id, char *sender, size_t sender_size,
     return true;
 }
 
+/* Identity always comes from the authenticated connection, never from a
+ * payload field. */
+static bool entry_is_conn(const cJSON *user, const P2PConn *conn)
+{
+    return user && json_int(user, "id", 0) == conn->user_id &&
+           strcmp(jstr(user, "peerId", ""), conn->peer_id) == 0;
+}
+
+static bool conn_is_friend(const P2PConn *conn)
+{
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, ensure_array(g_store, "friends"))
+        if (entry_is_conn(item, conn))
+            return true;
+    return false;
+}
+
+/* A friend, or someone we already have a conversation with. */
+static bool conn_may_dm(const P2PConn *conn)
+{
+    if (conn_is_friend(conn))
+        return true;
+    cJSON *dm = dm_find_by_peer(conn->peer_id);
+    return dm && json_int(dm, "peerUserId", 0) == conn->user_id;
+}
+
+/* Pending friend request (incoming or outgoing) belonging to this peer. */
+static cJSON *request_of_conn(cJSON *array, const P2PConn *conn)
+{
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, array)
+        if (entry_is_conn(cJSON_GetObjectItemCaseSensitive(item, "user"), conn))
+            return item;
+    return NULL;
+}
+
+/* Reject a message not authored by this peer, and replace the display fields
+ * with what this peer announced about itself. */
+static bool bind_author(const P2PConn *conn, cJSON *msg)
+{
+    if (!conn || json_int(msg, "senderId", 0) != conn->user_id)
+        return false;
+    P2PPeer *peer = peer_find_by_id(conn->peer_id);
+    const char *name = peer && peer->display_name[0] ? peer->display_name : "Peer";
+    cJSON *author = cJSON_CreateObject();
+    if (!author)
+        return false;
+    cJSON_AddNumberToObject(author, "id", conn->user_id);
+    cJSON_AddStringToObject(author, "displayName", name);
+    cJSON_AddStringToObject(author, "username", peer ? peer->username : "");
+    cJSON_DeleteItemFromObjectCaseSensitive(msg, "author");
+    cJSON_DeleteItemFromObjectCaseSensitive(msg, "senderName");
+    cJSON_AddItemToObject(msg, "author", author);
+    return true;
+}
+
 static void handle_chat_message(P2PConn *conn, cJSON *root)
 {
     int channel_id = json_int(root, "channelId", 0);
@@ -3282,18 +3604,12 @@ static void handle_chat_message(P2PConn *conn, cJSON *root)
     if (channel_id < 1 || !cJSON_IsObject(message))
         return;
     cJSON *channel = NULL;
+    if (!conn || json_int(message, "senderId", 0) != conn->user_id)
+        return;
     if (direct) {
-        cJSON *dm_meta = cJSON_GetObjectItemCaseSensitive(root, "dm");
-        const cJSON *author =
-            cJSON_GetObjectItemCaseSensitive(message, "author");
-        const char *peer_id = conn ? conn->peer_id : "";
-        int sender_id = json_int(message, "senderId", conn ? conn->user_id : 0);
-        const char *name = jstr(author, "displayName",
-                                jstr(message, "senderName", "Peer"));
-        const char *username = jstr(author, "username", "");
-        channel = dm_ensure_from_meta(dm_meta, peer_id, sender_id);
-        if (channel)
-            channel = dm_ensure(peer_id, sender_id, name, username);
+        if (!conn_may_dm(conn))
+            return;
+        channel = dm_ensure_from_meta(NULL, conn->peer_id, conn->user_id);
     } else {
         int guild_id = json_int(root, "guildId", 0);
         const cJSON *guild_meta =
@@ -3312,9 +3628,12 @@ static void handle_chat_message(P2PConn *conn, cJSON *root)
     if (!channel)
         return;
     cJSON *copy = cJSON_Duplicate(message, true);
-    if (!copy)
+    if (!copy || !bind_author(conn, copy)) {
+        cJSON_Delete(copy);
         return;
+    }
     if (message_insert(channel, copy)) {
+        message = copy; /* notifications must use the sanitised author */
 
         const char *text = jstr(message, "content", "");
         if (json_int(message, "senderId", 0) != g_self_user_id &&
@@ -3350,8 +3669,10 @@ static void handle_chat_update(P2PConn *conn, cJSON *root)
         json_int(message, "senderId", 0) != conn->user_id)
         return;
     cJSON *copy = cJSON_Duplicate(message, true);
-    if (!copy)
+    if (!copy || !bind_author(conn, copy)) {
+        cJSON_Delete(copy);
         return;
+    }
     if (idx >= 0)
         cJSON_ReplaceItemInArray(messages, idx, copy);
     g_event_flags |= P2P_EVENT_MESSAGES | P2P_EVENT_CHANNELS;
@@ -3379,10 +3700,12 @@ static void handle_history_sync(P2PConn *conn, cJSON *root)
         return;
     bool direct = jbool(root, "direct", false);
     cJSON *channel = NULL;
+    if (!conn)
+        return;
     if (direct) {
-        cJSON *dm_meta = cJSON_GetObjectItemCaseSensitive(root, "dm");
-        channel = dm_ensure_from_meta(dm_meta, conn ? conn->peer_id : "",
-                                      conn ? conn->user_id : 0);
+        if (!conn_may_dm(conn))
+            return;
+        channel = dm_ensure_from_meta(NULL, conn->peer_id, conn->user_id);
     } else {
         int guild_id = json_int(root, "guildId", 0);
         const cJSON *guild_meta =
@@ -3436,8 +3759,12 @@ static void handle_history_sync(P2PConn *conn, cJSON *root)
                 }
                 continue;
             }
+            /* Unsigned relayed messages cannot be verified: accept only
+             * what this peer wrote. */
             cJSON *copy = cJSON_Duplicate(item, true);
-            if (copy && message_insert(channel, copy))
+            if (copy && !bind_author(conn, copy))
+                cJSON_Delete(copy);
+            else if (copy && message_insert(channel, copy))
                 inserted = true;
         }
     }
@@ -3508,9 +3835,9 @@ static void handle_voice_signal(P2PConn *conn, cJSON *root)
     int target = json_int(root, "targetUserId", 0);
     if (target > 0 && target != g_self_user_id)
         return;
-    int from = json_int(root, "fromUserId", conn ? conn->user_id : 0);
+    int from = conn ? conn->user_id : 0;
     if (from < 1 || from == g_self_user_id ||
-        !is_friend(conn ? conn->user_id : from))
+        !is_friend(from))
         return;
     cJSON *sig = cJSON_CreateObject();
     if (!sig)
@@ -3535,12 +3862,11 @@ static void handle_voice_signal(P2PConn *conn, cJSON *root)
 
 static void handle_read_receipt(P2PConn *conn, cJSON *root)
 {
-    (void)conn;
     int channel_id = json_int(root, "channelId", 0);
     int user_id = json_int(root, "userId", 0);
     int last_read = json_int(root, "lastReadMessageId", 0);
     cJSON *dm = dm_find(channel_id);
-    if (!dm)
+    if (!dm || !conn || strcmp(jstr(dm, "peerPeerId", ""), conn->peer_id) != 0)
         return;
     if (user_id > 0 && user_id != json_int(dm, "peerUserId", 0))
         return;
@@ -3554,7 +3880,203 @@ static void handle_read_receipt(P2PConn *conn, cJSON *root)
 
 #define FILE_CHUNK 49152
 #define FILE_MAX (100 * 1024 * 1024)
-static struct { int id, sender, got; time_t last; char path[900], part[910]; } g_dl;
+/* One chunk on the wire. It is base64 inside one Noise message, which holds at
+ * most 65535 bytes. Must divide FILE_CHUNK (the on-disk record size). */
+#define FILE_WIRE_CHUNK 24576
+#define FILE_WINDOW 16     /* chunks in flight: 384 KB per round trip */
+#define FILE_REQS_PER_SEC 50 /* stays under P2P_MAX_MSGS_PER_SEC both ways */
+#define DL_RETRY_SECS 20   /* silence before asking again from "got" */
+#define DL_GIVE_UP_SECS 180
+static struct {
+    int id, sender, channel, got, asked, total, step;
+    time_t last, tried;
+    bool open; /* first reply arrived, so more may be requested */
+    char path[900], part[910];
+} g_dl;
+/* ---- encrypted attachment files: magic, then one sealed record per chunk ---- */
+#define ATT_MAGIC "EMBF1\n"
+#define ATT_HDR 6
+#define ATT_REC (FILE_CHUNK + 40) /* 24 byte nonce + 16 byte tag */
+
+static bool att_is_sealed(const char *path)
+{
+    char magic[ATT_HDR];
+    FILE *f = fopen(path, "rb");
+    bool yes = f && fread(magic, 1, ATT_HDR, f) == ATT_HDR &&
+               memcmp(magic, ATT_MAGIC, ATT_HDR) == 0;
+    if (f)
+        fclose(f);
+    return yes;
+}
+
+static long att_plain_size(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return -1;
+    if (!att_is_sealed(path))
+        return (long)st.st_size;
+    long body = (long)st.st_size - ATT_HDR, rest = body % ATT_REC;
+    return body / ATT_REC * FILE_CHUNK + (rest > 40 ? rest - 40 : 0);
+}
+
+/* The "last record" flag is authenticated, so truncation is detected. */
+static void att_aad(char *aad, size_t size, long index, bool last)
+{
+    snprintf(aad, size, "att:%ld:%d", index, last ? 1 : 0);
+}
+
+static bool att_put(FILE *f, long index, const unsigned char *data, size_t n, bool last)
+{
+    char aad[48];
+    att_aad(aad, sizeof(aad), index, last);
+    uint8_t *enc = NULL;
+    size_t len = 0;
+    if (!vault_encrypt(data, n, (const uint8_t *)aad, strlen(aad), &enc, &len))
+        return false;
+    bool ok = fseek(f, ATT_HDR + index * ATT_REC, SEEK_SET) == 0 &&
+              fwrite(enc, 1, len, f) == len;
+    free(enc);
+    return ok;
+}
+
+static bool att_get(FILE *f, long index, long total, unsigned char *out, size_t *n)
+{
+    long left = total - index * FILE_CHUNK;
+    if (left <= 0)
+        return false;
+    size_t want = left > FILE_CHUNK ? FILE_CHUNK : (size_t)left;
+    static unsigned char rec[ATT_REC];
+    if (fseek(f, ATT_HDR + index * ATT_REC, SEEK_SET) != 0 ||
+        fread(rec, 1, want + 40, f) != want + 40)
+        return false;
+    char aad[48];
+    att_aad(aad, sizeof(aad), index, left <= FILE_CHUNK);
+    uint8_t *plain = NULL;
+    size_t len = 0;
+    if (!vault_decrypt(rec, want + 40, (const uint8_t *)aad, strlen(aad), &plain, &len))
+        return false;
+    bool ok = len == want;
+    if (ok)
+        memcpy(out, plain, len);
+    free(plain);
+    *n = len;
+    return ok;
+}
+
+/* Reads plaintext at any offset. Files from older versions are not sealed. */
+static size_t att_read(const char *path, long off, unsigned char *out, size_t n)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    size_t done = 0;
+    if (!att_is_sealed(path)) {
+        done = fseek(f, off, SEEK_SET) ? 0 : fread(out, 1, n, f);
+    } else {
+        long total = att_plain_size(path);
+        static unsigned char chunk[FILE_CHUNK];
+        size_t len = 0;
+        while (done < n && att_get(f, (off + (long)done) / FILE_CHUNK, total, chunk, &len)) {
+            size_t skip = (size_t)((off + (long)done) % FILE_CHUNK);
+            if (skip >= len)
+                break;
+            size_t take = len - skip < n - done ? len - skip : n - done;
+            memcpy(out + done, chunk + skip, take);
+            done += take;
+        }
+    }
+    fclose(f);
+    return done;
+}
+
+/* seal: plaintext -> sealed file.  !seal: sealed -> private plaintext copy. */
+static bool att_convert(const char *from, const char *to, bool seal)
+{
+    struct stat st;
+    if (stat(from, &st) != 0)
+        return false;
+    long total = seal ? (long)st.st_size : att_plain_size(from);
+    char tmp[1100];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", to);
+    FILE *in = fopen(from, "rb");
+    FILE *out = in ? fopen(tmp, "wb") : NULL;
+    bool ok = out != NULL && total >= 0;
+#if !defined(_WIN32)
+    ok = ok && fchmod(fileno(out), 0600) == 0;
+#endif
+    if (ok && seal)
+        ok = fwrite(ATT_MAGIC, 1, ATT_HDR, out) == ATT_HDR;
+    static unsigned char buf[FILE_CHUNK];
+    for (long i = 0; ok && i * FILE_CHUNK < total; ++i) {
+        long left = total - i * FILE_CHUNK;
+        size_t n = left > FILE_CHUNK ? FILE_CHUNK : (size_t)left;
+        if (seal)
+            ok = fread(buf, 1, n, in) == n && att_put(out, i, buf, n, left <= FILE_CHUNK);
+        else
+            ok = att_get(in, i, total, buf, &n) && fwrite(buf, 1, n, out) == n;
+    }
+    if (in)
+        fclose(in);
+    if (out && fclose(out) != 0)
+        ok = false;
+#if defined(_WIN32)
+    if (ok)
+        remove(to);
+#endif
+    ok = ok && rename(tmp, to) == 0;
+    if (out && !ok)
+        remove(tmp);
+    return ok;
+}
+
+/* Gives the UI and other apps a readable copy, removed at start and exit. */
+static bool att_expose(const char *stored, const char *tag, char *out, size_t size)
+{
+    if (!att_is_sealed(stored)) {
+        snprintf(out, size, "%s", stored);
+        return access(stored, R_OK) == 0;
+    }
+    char dir[600];
+    snprintf(dir, sizeof(dir), "%s/open", g_data_dir);
+    if (!mkdir_p(dir))
+        return false;
+    snprintf(out, size, "%s/%s", dir, tag);
+    struct stat st;
+    if (stat(out, &st) == 0 && (long)st.st_size == att_plain_size(stored))
+        return true;
+    return att_convert(stored, out, false);
+}
+
+/* remove_all: delete the files in data_dir/sub, else seal old plaintext ones. */
+static void att_sweep(const char *sub, bool remove_all)
+{
+#if defined(__EMSCRIPTEN__)
+    (void)sub;
+    (void)remove_all;
+#else
+    char dir[600];
+    snprintf(dir, sizeof(dir), "%s/%s", g_data_dir, sub);
+    DIR *d = g_data_dir[0] ? opendir(dir) : NULL;
+    if (!d)
+        return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        char path[900];
+        if (e->d_name[0] == '.' ||
+            snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) >= (int)sizeof(path))
+            continue;
+        const char *dot = strrchr(e->d_name, '.');
+        if (remove_all)
+            unlink(path);
+        else if (vault_is_ready() && !att_is_sealed(path) &&
+                 !(dot && (!strcmp(dot, ".part") || !strcmp(dot, ".tmp"))))
+            (void)att_convert(path, path, true);
+    }
+    closedir(d);
+#endif
+}
+
 static const char FB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 static cJSON *find_attachment(cJSON *list, int id)
@@ -3585,19 +4107,25 @@ static struct {
 bool p2p_transfer_progress(int *out_percent, int *out_done_bytes,
                            int *out_total_bytes, bool *out_is_upload)
 {
-    if (!g_xfer.active || g_xfer.total <= 0)
+    int done = g_xfer.done, total = g_xfer.total;
+    bool upload = true;
+    if (g_dl.id && g_dl.total > 0) { /* shown from the first moment */
+        done = g_dl.got;
+        total = g_dl.total;
+        upload = false;
+    } else if (!g_xfer.active || total <= 0) {
         return false;
-    if (time(NULL) - g_xfer.last > 4) {
+    } else if (time(NULL) - g_xfer.last > 30) {
         g_xfer.active = false;
         return false;
     }
-    int pct = (int)((int64_t)g_xfer.done * 100 / g_xfer.total);
+    int pct = (int)((int64_t)done * 100 / total);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     if (out_percent) *out_percent = pct;
-    if (out_done_bytes) *out_done_bytes = g_xfer.done;
-    if (out_total_bytes) *out_total_bytes = g_xfer.total;
-    if (out_is_upload) *out_is_upload = g_xfer.is_upload;
+    if (out_done_bytes) *out_done_bytes = done;
+    if (out_total_bytes) *out_total_bytes = total;
+    if (out_is_upload) *out_is_upload = upload;
     return true;
 }
 
@@ -3617,13 +4145,11 @@ static void handle_file_get(P2PConn *conn, cJSON *root)
         return;
     char path[900];
     snprintf(path, sizeof(path), "%s/attachments/%s", g_data_dir, jstr(a, "storedName", ""));
-    FILE *f = fopen(path, "rb");
-    if (!f)
+    static unsigned char raw[FILE_WIRE_CHUNK];
+    static char text[FILE_WIRE_CHUNK / 3 * 4 + 1];
+    size_t n = att_read(path, off, raw, sizeof(raw));
+    if (n == 0 && att_plain_size(path) != off)
         return;
-    static unsigned char raw[FILE_CHUNK];
-    static char text[FILE_CHUNK / 3 * 4 + 1];
-    size_t n = fseek(f, off, SEEK_SET) ? 0 : fread(raw, 1, sizeof(raw), f);
-    fclose(f);
     char *o = text;
     for (size_t i = 0; i < n; i += 3) {
         unsigned v = (unsigned)raw[i] << 16;
@@ -3652,19 +4178,71 @@ static void handle_file_get(P2PConn *conn, cJSON *root)
     cJSON_Delete(msg);
 }
 
-static bool request_chunk(P2PConn *conn, int channel_id)
+static bool request_chunk(P2PConn *conn, int offset)
 {
-    static int channel;
-    if (channel_id)
-        channel = channel_id;
     cJSON *msg = cJSON_CreateObject();
     cJSON_AddStringToObject(msg, "type", "file_get");
-    cJSON_AddNumberToObject(msg, "fileChannel", channel);
+    cJSON_AddNumberToObject(msg, "fileChannel", g_dl.channel);
     cJSON_AddNumberToObject(msg, "id", g_dl.id);
-    cJSON_AddNumberToObject(msg, "offset", g_dl.got);
+    cJSON_AddNumberToObject(msg, "offset", offset);
     bool ok = conn_send_json(conn, msg);
     cJSON_Delete(msg);
     return ok;
+}
+
+/* Keep FILE_WINDOW requests outstanding instead of one per round trip. */
+static void fill_window(P2PConn *conn)
+{
+    static time_t second;
+    static int sent;
+    if (second != time(NULL)) {
+        second = time(NULL);
+        sent = 0;
+    }
+    while (sent < FILE_REQS_PER_SEC && g_dl.asked < g_dl.total &&
+           g_dl.asked - g_dl.got < FILE_WINDOW * FILE_WIRE_CHUNK) {
+        if (!request_chunk(conn, g_dl.asked))
+            break;
+        g_dl.asked += FILE_WIRE_CHUNK;
+        ++sent;
+    }
+}
+
+static P2PConn *conn_for_user(int user_id)
+{
+    for (int i = 0; i < P2P_MAX_CONNS; ++i) {
+        P2PConn *c = &g_conns[i];
+        if (c->used && c->hello_received && !c->connecting && c->user_id == user_id)
+            return c;
+    }
+    return NULL;
+}
+
+/* Retries stalled downloads (also across reconnects). */
+static void download_tick(void)
+{
+    if (!g_dl.id)
+        return;
+    time_t now = time(NULL);
+    if (now - g_dl.last >= DL_GIVE_UP_SECS) {
+        g_dl.id = 0; /* the .part file stays, so a later try resumes */
+        g_event_flags |= P2P_EVENT_MESSAGES;
+        return;
+    }
+    if (now - g_dl.last < DL_RETRY_SECS || now - g_dl.tried < DL_RETRY_SECS) {
+        P2PConn *live = g_dl.open ? conn_for_user(g_dl.sender) : NULL;
+        if (live)
+            fill_window(live); /* resume after the per-second cap */
+        return;
+    }
+    g_dl.tried = now;
+    g_dl.open = false;
+    P2PConn *c = conn_for_user(g_dl.sender);
+    if (c) {
+        g_dl.asked = g_dl.got;
+        if (request_chunk(c, g_dl.got))
+            g_dl.asked += FILE_WIRE_CHUNK;
+    }
 }
 
 static void handle_file_data(P2PConn *conn, cJSON *root)
@@ -3688,23 +4266,35 @@ static void handle_file_data(P2PConn *conn, cJSON *root)
             raw[n++] = (unsigned char)(v >> (bits -= 8));
         }
     }
-    if (n > (size_t)(total - g_dl.got))
-        return;
+    int left = total - g_dl.got;
+    if (left < 0 || n != (size_t)(left > FILE_WIRE_CHUNK ? FILE_WIRE_CHUNK : left))
+        return; /* every chunk but the last is exactly full */
 
-    FILE *f = fopen(g_dl.part, g_dl.got ? "r+b" : "wb");
-    if (!f)
-        return;
-    bool ok = fseek(f, g_dl.got, SEEK_SET) == 0 && fwrite(raw, 1, n, f) == n;
-    if (fclose(f) != 0 || !ok)
-        return;
+    /* Collect wire chunks into one on-disk record, then seal and write it. */
+    static unsigned char record[FILE_CHUNK];
+    size_t at = (size_t)(g_dl.got % FILE_CHUNK), have = at + n;
+    long index = g_dl.got / FILE_CHUNK;
+    bool last = g_dl.got + (int)n >= total;
+    memcpy(record + at, raw, n);
+    if (have == FILE_CHUNK || last) {
+        FILE *f = fopen(g_dl.part, index ? "r+b" : "wb");
+        if (!f)
+            return;
+        bool ok = index || fwrite(ATT_MAGIC, 1, ATT_HDR, f) == ATT_HDR;
+        if (ok && have)
+            ok = att_put(f, index, record, have, last);
+        if (fclose(f) != 0 || !ok)
+            return;
+    }
+    g_dl.open = true;
     g_dl.got += (int)n;
+    g_dl.total = total;
     g_dl.last = time(NULL);
-    g_xfer.id = g_dl.id;
-    g_xfer.done = g_dl.got;
-    g_xfer.total = total;
-    g_xfer.is_upload = false;
-    g_xfer.last = g_dl.last;
-    g_xfer.active = (total > 0 && g_dl.got < total);
+    int step = total > 0 ? (int)((int64_t)g_dl.got * 20 / total) : 20;
+    if (step != g_dl.step) { /* redraw every 5% */
+        g_dl.step = step;
+        g_event_flags |= P2P_EVENT_MESSAGES;
+    }
     if (g_dl.got >= total) {
 #ifdef _WIN32
         if (!ember_replace_file(g_dl.part, g_dl.path))
@@ -3714,9 +4304,21 @@ static void handle_file_data(P2PConn *conn, cJSON *root)
             remove(g_dl.part);
 #endif
         g_dl.id = 0;
+        g_event_flags |= P2P_EVENT_MESSAGES;
     } else if (n) {
-        request_chunk(conn, 0);
+        fill_window(conn);
     }
+}
+
+int p2p_download_percent(int channel_id, int message_id, int index)
+{
+    cJSON *ch = channel_find_any(channel_id, NULL, NULL);
+    cJSON *m = ch ? message_find_in_array(channel_messages(ch), message_id, NULL) : NULL;
+    cJSON *a = m ? cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(m, "attachments"), index) : NULL;
+    if (!a || !g_dl.id || g_dl.total <= 0 || g_dl.id != json_int(a, "id", 0) ||
+        g_dl.sender != json_int(m, "senderId", 0))
+        return -1; /* not the file being downloaded right now */
+    return (int)((int64_t)g_dl.got * 100 / g_dl.total);
 }
 
 int p2p_attachment(int channel_id, int message_id, int index, char *out, size_t size)
@@ -3729,51 +4331,58 @@ int p2p_attachment(int channel_id, int message_id, int index, char *out, size_t 
     int id = json_int(a, "id", 0), sender = json_int(m, "senderId", 0);
     if (sender == g_self_user_id) {
         cJSON *mine = find_attachment(ensure_array(g_store, "attachments"), id);
-        snprintf(out, size, "%s/attachments/%s", g_data_dir, jstr(mine, "storedName", ""));
-        return mine ? 1 : -1;
+        if (!mine)
+            return -1;
+        char stored[900];
+        snprintf(stored, sizeof(stored), "%s/attachments/%s", g_data_dir,
+                 jstr(mine, "storedName", ""));
+        return att_expose(stored, jstr(mine, "storedName", ""), out, size) ? 1 : -1;
     }
     char name[96];
     sanitize_filename(jstr(a, "filename", "file"), name, sizeof(name));
     char dir[600], path[900];
     snprintf(dir, sizeof(dir), "%s/downloads", g_data_dir);
     snprintf(path, sizeof(path), "%s/%d_%d_%s", dir, sender, id, name);
-    if (access(path, R_OK) == 0) {
-        snprintf(out, size, "%s", path);
-        return 1;
-    }
-    if (g_dl.id && time(NULL) - g_dl.last < 60)
-        return g_dl.id == id && g_dl.sender == sender ? 0 : -1;
-    if (g_dl.id && g_dl.id == id) {
-        g_dl.id = 0;
-        return -1;
-    }
-    for (int i = 0; i < P2P_MAX_CONNS; ++i) {
-        P2PConn *c = &g_conns[i];
-        if (!c->used || !c->hello_received || c->connecting || c->user_id != sender)
-            continue;
-        if (!mkdir_p(dir))
-            return -1;
-        g_dl.id = id;
-        g_dl.sender = sender;
-        g_dl.got = 0;
-        g_dl.last = time(NULL);
-        snprintf(g_dl.path, sizeof(g_dl.path), "%s", path);
-        snprintf(g_dl.part, sizeof(g_dl.part), "%s.part", path);
-        if (request_chunk(c, channel_id))
+    if (access(path, R_OK) == 0)
+        return att_expose(path, strrchr(path, '/') + 1, out, size) ? 1 : -1;
+    P2PConn *c = conn_for_user(sender);
+    if (g_dl.id) {
+        if (g_dl.id == id && g_dl.sender == sender)
             return 0;
-        g_dl.id = 0;
+        return c ? 0 : -1; /* queued behind the current download */
     }
+    if (!c || !mkdir_p(dir))
+        return -1;
+    memset(&g_dl, 0, sizeof(g_dl));
+    g_dl.id = id;
+    g_dl.sender = sender;
+    g_dl.channel = channel_id;
+    g_dl.total = json_int(a, "size", 0);
+    g_dl.last = g_dl.tried = time(NULL);
+    snprintf(g_dl.path, sizeof(g_dl.path), "%s", path);
+    snprintf(g_dl.part, sizeof(g_dl.part), "%s.part", path);
+    struct stat st;
+    if (stat(g_dl.part, &st) == 0 && att_is_sealed(g_dl.part)) {
+        long whole = (long)(st.st_size - ATT_HDR) / ATT_REC * FILE_CHUNK;
+        if (whole > 0 && whole < g_dl.total)
+            g_dl.got = (int)whole;
+    }
+    /* one request first; the reply confirms the size and opens the window */
+    if (request_chunk(c, g_dl.got)) {
+        g_dl.asked = g_dl.got + FILE_WIRE_CHUNK;
+        return 0;
+    }
+    g_dl.id = 0;
     return -1;
 }
 
 static void handle_typing(P2PConn *conn, cJSON *root)
 {
     int channel_id = json_int(root, "channelId", 0);
-    int user_id = json_int(root, "userId", conn ? conn->user_id : 0);
-    if (user_id == g_self_user_id || channel_id < 1)
+    if (!conn || channel_id < 1)
         return;
-    const char *name = jstr(root, "displayName",
-                            jstr(root, "name", "Someone"));
+    P2PPeer *peer = peer_find_by_id(conn->peer_id);
+    const char *name = peer ? peer->display_name : "";
     if (!name[0])
         name = "Someone";
     g_last_typing_channel = channel_id;
@@ -3799,29 +4408,151 @@ static void send_late_invite(P2PConn *conn)
     cJSON_Delete(invite);
 }
 
+static bool is_valid_peer_id(const char *peer_id)
+{
+    if (!peer_id || !peer_id[0])
+        return false;
+    size_t len = strlen(peer_id);
+    if (len > 63)
+        return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)peer_id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'))
+            return false;
+    }
+    return true;
+}
+
 static void handle_hello(P2PConn *conn, cJSON *root)
 {
-    const char *peer_id = jstr(root, "peerId", "");
-    int user_id = json_int(root, "userId", 0);
-    if (!conn || !peer_id[0] || user_id < 1 ||
-        strcmp(peer_id, g_self_peer_id) == 0) {
-        if (conn)
-            conn_close(conn);
+    if (!conn || !conn->e2ee_ready) {
+        if (conn) conn_close(conn);
         return;
     }
+    /* Reject duplicate hello messages to prevent mid-session rebinding. */
+    if (conn->hello_received) {
+        p2p_log("SECURITY: duplicate hello on authenticated connection; closing");
+        conn_close(conn);
+        return;
+    }
+    const char *peer_id = jstr(root, "peerId", "");
+    int user_id = json_int(root, "userId", 0);
+    if (!is_valid_peer_id(peer_id) || user_id < 1 ||
+        strcmp(peer_id, g_self_peer_id) == 0 ||
+        user_id == g_self_user_id) {
+        conn_close(conn);
+        return;
+    }
+    /* When we initiated a connection to a .onion address, bind the peer_id
+     * tag to the dialed onion prefix to prevent onion/peerId impersonation. */
+    const char *dial_tag = strchr(peer_id, '-');
+    if (conn->initiated_by_us && strstr(conn->ip, ".onion") &&
+        dial_tag && strlen(dial_tag + 1) == 20 &&
+        strncmp(dial_tag + 1, conn->ip, 20) != 0) {
+        p2p_log("SECURITY: peerId tag does not match dialed .onion address; closing");
+        conn_close(conn);
+        return;
+    }
+    /* Verify authenticated Noise static public key against pinned peer key. */
+    uint8_t remote_pub[E2EE_KEY_LEN];
+    if (!e2ee_noise_get_remote_pub(&conn->noise, remote_pub)) {
+        conn_close(conn);
+        return;
+    }
+    char remote_pub_b64[64];
+    char remote_fp[24];
+    e2ee_base64_encode(remote_pub, E2EE_KEY_LEN,
+                       remote_pub_b64, sizeof(remote_pub_b64));
+    e2ee_key_fingerprint(remote_pub, remote_fp, sizeof(remote_fp));
+    /* Require explicit e2eePub matching the Noise-authenticated static key. */
+    const char *peer_pub_b64 = jstr(root, "e2eePub", "");
+    uint8_t claimed[E2EE_KEY_LEN + 4];
+    if (!peer_pub_b64[0] ||
+        e2ee_base64_decode(peer_pub_b64, claimed, sizeof(claimed)) != E2EE_KEY_LEN ||
+        !e2ee_ct_equal(claimed, remote_pub, E2EE_KEY_LEN)) {
+        p2p_log("SECURITY: hello e2eePub missing or mismatched with Noise key");
+        e2ee_secure_zero(remote_pub, sizeof(remote_pub));
+        conn_close(conn);
+        return;
+    }
+    /* Check pin in both knownPeers and friends arrays, and prevent userId
+     * hijacking across distinct peerIds. */
+    cJSON *friends = ensure_array(g_store, "friends");
+    cJSON *fit = NULL;
+    cJSON_ArrayForEach(fit, friends) {
+        cJSON *fuser = cJSON_GetObjectItemCaseSensitive(fit, "user");
+        int fuid = json_int(fuser, "id", json_int(fit, "id", json_int(fit, "userId", 0)));
+        const char *fpid = jstr(fuser, "peerId", jstr(fit, "peerId", ""));
+        if (fuid == user_id && fpid[0] && strcmp(fpid, peer_id) != 0) {
+            p2p_log("SECURITY: peer claimed existing friend's userId with different peerId; rejecting");
+            e2ee_secure_zero(remote_pub, sizeof(remote_pub));
+            conn_close(conn);
+            return;
+        }
+    }
+    cJSON *known = ensure_array(g_store, "knownPeers");
+    cJSON *pin_entry = NULL;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, known) {
+        const char *kpid = jstr(it, "peerId", "");
+        int kuid = json_int(it, "userId", 0);
+        bool same_peer = strcmp(kpid, peer_id) == 0;
+        if ((!same_peer && kpid[0] && kuid == user_id) ||
+            (same_peer && kuid > 0 && kuid != user_id)) {
+            p2p_log("SECURITY: userId does not match the known peer; rejecting");
+            e2ee_secure_zero(remote_pub, sizeof(remote_pub));
+            conn_close(conn);
+            return;
+        }
+        if (same_peer)
+            pin_entry = it; /* keep scanning for userId conflicts */
+    }
+    if (pin_entry) {
+        if (json_int(pin_entry, "userId", 0) < 1) {
+            jset_int(pin_entry, "userId", user_id);
+            save_store();
+        }
+        const char *pinned_b64 = jstr(pin_entry, "pinnedPub", "");
+        if (pinned_b64[0]) {
+            uint8_t pinned_pub[E2EE_KEY_LEN + 4];
+            if (e2ee_base64_decode(pinned_b64, pinned_pub,
+                                   sizeof(pinned_pub)) != E2EE_KEY_LEN ||
+                !e2ee_ct_equal(pinned_pub, remote_pub, E2EE_KEY_LEN)) {
+                char expected_fp[24] = "";
+                if (e2ee_base64_decode(pinned_b64, pinned_pub,
+                                       sizeof(pinned_pub)) == E2EE_KEY_LEN)
+                    e2ee_key_fingerprint(pinned_pub, expected_fp, sizeof(expected_fp));
+                fprintf(stderr,
+                        "[p2p] SECURITY: KEY CHANGE DETECTED (expected fp=%s got fp=%s); rejecting connection\n",
+                        expected_fp, remote_fp);
+                e2ee_secure_zero(remote_pub, sizeof(remote_pub));
+                conn_close(conn);
+                return;
+            }
+        } else {
+            jset_str(pin_entry, "pinnedPub", remote_pub_b64);
+            jset_str(pin_entry, "pinnedFp", remote_fp);
+            jset_bool(pin_entry, "verified", false);
+            save_store();
+        }
+    } else if (known) {
+        cJSON *entry = cJSON_CreateObject();
+        if (entry) {
+            cJSON_AddStringToObject(entry, "peerId", peer_id);
+            cJSON_AddNumberToObject(entry, "userId", user_id);
+            cJSON_AddStringToObject(entry, "pinnedPub", remote_pub_b64);
+            cJSON_AddStringToObject(entry, "pinnedFp", remote_fp);
+            cJSON_AddBoolToObject(entry, "verified", false);
+            cJSON_AddItemToArray(known, entry);
+            save_store();
+        }
+    }
+    e2ee_secure_zero(remote_pub, sizeof(remote_pub));
     copy_text(conn->peer_id, sizeof(conn->peer_id), peer_id);
     conn->user_id = user_id;
     conn->hello_received = true;
     conn->last_activity = time(NULL);
-    ensure_e2ee_keypair();
-    const char *peer_pub_b64 = jstr(root, "e2eePub", "");
-    if (peer_pub_b64[0]) {
-        uint8_t peer_pub[E2EE_KEY_LEN + 4];
-        if (e2ee_base64_decode(peer_pub_b64, peer_pub, sizeof(peer_pub)) == E2EE_KEY_LEN) {
-            conn->e2ee_ready = e2ee_derive_session_key(
-                conn->e2ee_key, g_e2ee_priv, peer_pub, "ember-p2p-session-v1");
-        }
-    }
     if (p2p_debug_enabled())
         fprintf(stderr, "[p2p] hello from %s on init=%d conn=%p\n", peer_id,
                 conn->initiated_by_us ? 1 : 0, (void *)conn);
@@ -3892,41 +4623,100 @@ static void handle_hello(P2PConn *conn, cJSON *root)
     g_event_flags |= P2P_EVENT_PRESENCE | P2P_EVENT_CHANNELS;
 }
 
+static void handle_conn_message_inner(P2PConn *conn, cJSON *root);
+
 static void handle_conn_message(P2PConn *conn, cJSON *root)
 {
-    if (!root || !cJSON_IsObject(root))
+    if (!root || !cJSON_IsObject(root) || !conn || !conn->used)
+        return;
+    const char *type = jstr(root, "type", "");
+    if (!conn->e2ee_ready) {
+        if (strcmp(type, "noise") == 0) {
+            handle_noise_handshake(conn, root);
+            return;
+        }
+        /* Reject all unencrypted non-handshake messages before Noise completes. */
+        conn_close(conn);
+        return;
+    }
+    /* After Noise completes, reject all plaintext (anti-downgrade). */
+    if (strcmp(type, "e2ee") != 0) {
+        conn_close(conn);
+        return;
+    }
+    if (json_int(root, "v", 0) != 2) {
+        conn_close(conn);
+        return;
+    }
+    const char *ct_b64 = jstr(root, "c", "");
+    if (!ct_b64[0] || strlen(ct_b64) > (size_t)P2P_LINE_LIMIT * 2) {
+        conn_close(conn);
+        return;
+    }
+    size_t ct_cap = (strlen(ct_b64) / 4) * 3 + 4;
+    uint8_t *ct = malloc(ct_cap);
+    char *pt = malloc(ct_cap + 1);
+    if (!ct || !pt) {
+        free(ct);
+        free(pt);
+        conn_close(conn);
+        return;
+    }
+    int ct_len = e2ee_base64_decode(ct_b64, ct, ct_cap);
+    size_t pt_len = 0;
+    bool ok = ct_len >= E2EE_TAG_LEN &&
+              e2ee_noise_decrypt(&conn->noise, ct, (size_t)ct_len,
+                                 (uint8_t *)pt, ct_cap, &pt_len);
+    e2ee_secure_zero(ct, ct_cap);
+    free(ct);
+    if (!ok) {
+        e2ee_secure_zero(pt, ct_cap + 1);
+        free(pt);
+        p2p_log("Noise decrypt failed; terminating connection");
+        conn_close(conn);
+        return;
+    }
+    pt[pt_len] = '\0';
+    if (memchr(pt, '\0', pt_len) != NULL) {
+        e2ee_secure_zero(pt, pt_len);
+        free(pt);
+        conn_close(conn);
+        return;
+    }
+    cJSON *inner = cJSON_ParseWithLength(pt, pt_len);
+    e2ee_secure_zero(pt, pt_len);
+    free(pt);
+    if (!inner || !cJSON_IsObject(inner)) {
+        cJSON_Delete(inner);
+        conn_close(conn);
+        return;
+    }
+    const char *inner_type = jstr(inner, "type", "");
+    if (strcmp(inner_type, "e2ee") == 0 || strcmp(inner_type, "noise") == 0) {
+        cJSON_Delete(inner);
+        conn_close(conn);
+        return;
+    }
+    handle_conn_message_inner(conn, inner);
+    cJSON_Delete(inner);
+}
+
+static void handle_conn_message_inner(P2PConn *conn, cJSON *root)
+{
+    if (!root || !cJSON_IsObject(root) || !conn || !conn->used)
         return;
     const char *type = jstr(root, "type", "");
     if (strcmp(type, "hello") == 0) {
         handle_hello(conn, root);
         return;
     }
-    if (!conn->hello_received)
-        return;
-    if (strcmp(type, "e2ee") == 0) {
-        if (!conn->e2ee_ready)
-            return;
-        const char *nonce_b64 = jstr(root, "n", "");
-        const char *ct_b64 = jstr(root, "c", "");
-        if (!nonce_b64[0] || !ct_b64[0])
-            return;
-        size_t max_pt = strlen(ct_b64) + 16;
-        char *pt = malloc(max_pt);
-        if (!pt)
-            return;
-        if (e2ee_decrypt_text(conn->e2ee_key, nonce_b64, ct_b64, pt, max_pt)) {
-            cJSON *inner = cJSON_Parse(pt);
-            if (inner) {
-                const char *inner_type = jstr(inner, "type", "");
-                if (strcmp(inner_type, "e2ee") != 0 &&
-                    strcmp(inner_type, "hello") != 0)
-                    handle_conn_message(conn, inner);
-                cJSON_Delete(inner);
-            }
-        }
-        free(pt);
+    if (strcmp(type, "noise_rekey") == 0) {
+        p2p_log("Peer requested Noise session rekey; closing to re-handshake");
+        conn_close(conn);
         return;
     }
+    if (!conn->hello_received)
+        return;
     P2PPeer *alive = peer_find_by_id(conn->peer_id);
     if (alive) {
         if (!alive->online)
@@ -3962,7 +4752,7 @@ static void handle_conn_message(P2PConn *conn, cJSON *root)
         handle_history_sync(conn, root);
     else if (strcmp(type, "guild_sync") == 0)
         merge_guild_sync(cJSON_GetObjectItemCaseSensitive(root, "guild"));
-    else if (strcmp(type, "dm_open") == 0)
+    else if (strcmp(type, "dm_open") == 0 && conn_may_dm(conn))
         dm_ensure_from_meta(cJSON_GetObjectItemCaseSensitive(root, "dm"),
                             conn->peer_id, conn->user_id);
     else if (strcmp(type, "read_receipt") == 0)
@@ -4477,7 +5267,15 @@ static void poll_listener(void)
 #if !defined(__EMSCRIPTEN__)
     if (g_tcp_fd < 0)
         return;
-    for (;;) {
+    time_t now = time(NULL);
+    if (g_accept_window_start == 0 ||
+        now - g_accept_window_start >= P2P_ACCEPT_WINDOW_SECS) {
+        g_accept_window_start = now;
+        g_accept_window_count = 0;
+    }
+    for (int budget = 0; budget < P2P_ACCEPT_BUDGET_PER_TICK; ++budget) {
+        if (g_accept_window_count >= P2P_MAX_ACCEPTS_PER_WINDOW)
+            break;
         struct sockaddr_in from;
         socklen_t from_len = sizeof(from);
         int fd = accept(g_tcp_fd, (struct sockaddr *)&from, &from_len);
@@ -4486,6 +5284,7 @@ static void poll_listener(void)
                 break;
             break;
         }
+        g_accept_window_count++;
         set_nonblocking(fd);
         int yes = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
@@ -4498,7 +5297,7 @@ static void poll_listener(void)
             close(fd);
             continue;
         }
-        conn_send_hello(conn);
+        conn_start_noise(conn);
     }
 #endif
 }
@@ -4513,9 +5312,26 @@ static void conn_consume_lines(P2PConn *conn)
         if (!newline)
             break;
         char *buf = conn->inbuf;
+        size_t line_len = (size_t)(newline - (buf + start));
         *newline = '\0';
         char *line = buf + start;
         start = scan = (size_t)(newline - buf) + 1;
+        if (memchr(line, '\0', line_len) != NULL) {
+            conn_close(conn);
+            return;
+        }
+        time_t now = time(NULL);
+        if (conn->msg_window_start != now) {
+            conn->msg_window_start = now;
+            conn->msg_window_count = 0;
+        }
+        int rate_limit = conn->e2ee_ready ? P2P_MAX_MSGS_PER_SEC
+                                          : P2P_MAX_UNAUTH_MSGS_PER_SEC;
+        if (++conn->msg_window_count > rate_limit) {
+            p2p_log("SECURITY: per-connection message rate limit exceeded; closing");
+            conn_close(conn);
+            return;
+        }
 
         conn_process_line(conn, line);
         if (!conn->used || conn->inbuf != buf)
@@ -4537,16 +5353,16 @@ static void poll_conns(void)
         if (!conn->used)
             continue;
         if (conn->connecting) {
-            fd_set write_fds;
-            FD_ZERO(&write_fds);
-            FD_SET(conn->fd, &write_fds);
-            struct timeval tv = {0, 0};
-            int ready = select(conn->fd + 1, NULL, &write_fds, NULL, &tv);
+            struct pollfd pfd;
+            pfd.fd = conn->fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int ready = poll(&pfd, 1, 0);
             if (ready < 0) {
                 if (errno == EINTR)
                     continue;
                 if (p2p_debug_enabled())
-                    fprintf(stderr, "[p2p] select failed fd=%d errno=%d\n",
+                    fprintf(stderr, "[p2p] poll failed fd=%d errno=%d\n",
                             conn->fd, errno);
                 conn_close(conn);
                 continue;
@@ -4561,7 +5377,7 @@ static void poll_conns(void)
                 if (p2p_debug_enabled())
                     fprintf(stderr, "[p2p] connected outgoing fd=%d\n", conn->fd);
                 conn->connecting = false;
-                conn_send_hello(conn);
+                conn_start_noise(conn);
             } else {
                 if (p2p_debug_enabled())
                     fprintf(stderr, "[p2p] connect failed fd=%d err=%d\n",
@@ -4574,26 +5390,38 @@ static void poll_conns(void)
             continue;
         if (!conn_flush(conn))
             continue;
-        for (;;) {
+        for (int budget = 0; budget < P2P_RECV_BUDGET_PER_TICK; ++budget) {
             char temp[8192];
             ssize_t got = recv(conn->fd, temp, sizeof(temp), 0);
             if (got > 0) {
                 if (p2p_debug_enabled())
                     fprintf(stderr, "[p2p] recv %zd init=%d\n", got,
                             conn->initiated_by_us ? 1 : 0);
-                if (conn->inlen + (size_t)got > P2P_LINE_LIMIT) {
+                if ((size_t)got > P2P_LINE_LIMIT ||
+                    conn->inlen > P2P_LINE_LIMIT - (size_t)got) {
                     conn_close(conn);
                     break;
                 }
-                if (conn->inlen + (size_t)got + 1 > conn->incap) {
+                size_t need = conn->inlen + (size_t)got + 1;
+                if (need > conn->incap) {
                     size_t cap = conn->incap ? conn->incap : 8192;
-                    while (cap < conn->inlen + (size_t)got + 1)
+                    while (cap < need) {
+                        if (cap > SIZE_MAX / 2) {
+                            cap = need;
+                            break;
+                        }
                         cap *= 2;
+                    }
+                    if (!conn_can_grow_global_mem(conn->incap, cap)) {
+                        conn_close(conn);
+                        break;
+                    }
                     char *grown = realloc(conn->inbuf, cap);
                     if (!grown) {
                         conn_close(conn);
                         break;
                     }
+                    g_total_conn_mem += (cap - conn->incap);
                     conn->inbuf = grown;
                     conn->incap = cap;
                 }
@@ -4630,8 +5458,12 @@ static void keep_alive(void)
         P2PConn *c = &g_conns[i];
         if (!c->used)
             continue;
-        if (c->hello_received ? now - c->last_recv > 40
-                              : now - c->opened_at > 120) {
+        int hs_timeout = strstr(c->ip, ".onion") ? P2P_ONION_HANDSHAKE_TIMEOUT
+                                                 : P2P_HANDSHAKE_TIMEOUT;
+        if (c->connecting && now - c->opened_at > P2P_CONNECT_TIMEOUT) {
+            conn_close(c);
+        } else if (c->hello_received ? now - c->last_recv > 40
+                                     : now - c->opened_at > hs_timeout) {
             conn_close(c);
         } else if (c->hello_received && now - c->last_ping >= 10) {
             c->last_ping = now;
@@ -4732,6 +5564,7 @@ int p2p_poll(P2PClient *client)
         poll_udp();
         poll_listener();
         poll_conns();
+        download_tick();
         if (now - g_last_cleanup >= 2) {
             g_last_cleanup = now;
             keep_alive();
@@ -4936,11 +5769,10 @@ static void handle_friend_request(P2PConn *conn, cJSON *root)
     const cJSON *user = cJSON_GetObjectItemCaseSensitive(root, "user");
     if (!conn || !cJSON_IsObject(user) || request_id < 1)
         return;
-    int uid = json_int(user, "id", conn->user_id);
-    if (uid < 1 || uid == g_self_user_id)
+    int uid = conn->user_id;
+    if (json_int(user, "id", uid) != uid)
         return;
-    cJSON *friends = ensure_array(g_store, "friends");
-    if (friend_entry_find(friends, uid)) {
+    if (conn_is_friend(conn)) {
         send_friend_accept(conn, request_id);
         return;
     }
@@ -4960,7 +5792,7 @@ static void handle_friend_request(P2PConn *conn, cJSON *root)
     }
 
     cJSON *incoming = ensure_array(g_store, "incoming");
-    cJSON *existing = friend_entry_find(incoming, uid);
+    cJSON *existing = request_of_conn(incoming, conn);
     if (!existing) {
         cJSON *entry = cJSON_CreateObject();
         if (entry) {
@@ -4972,6 +5804,7 @@ static void handle_friend_request(P2PConn *conn, cJSON *root)
                                     jstr(root, "createdAt", created));
             cJSON *copy = cJSON_Duplicate(user, true);
             if (copy) {
+                jset_int(copy, "id", uid);
                 jset_str(copy, "peerId", conn->peer_id);
                 cJSON_AddItemToObject(entry, "user", copy);
             }
@@ -4981,7 +5814,7 @@ static void handle_friend_request(P2PConn *conn, cJSON *root)
         }
     }
     cJSON *outgoing = ensure_array(g_store, "outgoing");
-    cJSON *pending = friend_entry_find(outgoing, uid);
+    cJSON *pending = request_of_conn(outgoing, conn);
     if (pending) {
         cJSON *pending_user = cJSON_GetObjectItemCaseSensitive(pending, "user");
         if (pending_user) {
@@ -5001,25 +5834,20 @@ static void handle_friend_accept(P2PConn *conn, cJSON *root)
 {
     if (!conn)
         return;
-    int request_id = json_int(root, "requestId", 0);
     const cJSON *user = cJSON_GetObjectItemCaseSensitive(root, "user");
-    cJSON *copy = cJSON_IsObject(user) ? cJSON_Duplicate(user, true) : NULL;
+    /* Only an answer to a request we actually sent to this peer counts. */
+    cJSON *outgoing = ensure_array(g_store, "outgoing");
+    cJSON *pending = request_of_conn(outgoing, conn);
+    if (!pending || !cJSON_IsObject(user))
+        return;
+    cJSON *copy = cJSON_Duplicate(user, true);
     if (!copy)
         return;
+    jset_int(copy, "id", conn->user_id);
     jset_str(copy, "peerId", conn->peer_id);
-    int uid = json_int(copy, "id", conn->user_id);
-    if (uid < 1) {
-        cJSON_Delete(copy);
-        return;
-    }
-    cJSON *outgoing = ensure_array(g_store, "outgoing");
-    cJSON *pending = request_id > 0 ? request_find(outgoing, request_id) : NULL;
-    if (!pending)
-        pending = friend_entry_find(outgoing, uid);
-    if (pending)
-        array_remove_pointer(outgoing, pending);
+    array_remove_pointer(outgoing, pending);
     cJSON *incoming = ensure_array(g_store, "incoming");
-    cJSON *inc = friend_entry_find(incoming, uid);
+    cJSON *inc = request_of_conn(incoming, conn);
     if (inc)
         array_remove_pointer(incoming, inc);
     friend_add_from_user(copy);
@@ -5029,15 +5857,13 @@ static void handle_friend_accept(P2PConn *conn, cJSON *root)
 
 static void handle_friend_decline(P2PConn *conn, cJSON *root)
 {
+    (void)root;
     if (!conn)
         return;
-    int request_id = json_int(root, "requestId", 0);
-    cJSON *outgoing = ensure_array(g_store, "outgoing");
-    cJSON *pending = request_id > 0 ? request_find(outgoing, request_id) : NULL;
-    if (!pending)
-        pending = friend_entry_find(outgoing, conn->user_id);
+    cJSON *list = ensure_array(g_store, "outgoing");
+    cJSON *pending = request_of_conn(list, conn);
     if (pending) {
-        array_remove_pointer(outgoing, pending);
+        array_remove_pointer(list, pending);
         g_store_dirty = true;
         g_event_flags |= P2P_EVENT_FRIENDS;
         save_store();
@@ -5046,15 +5872,13 @@ static void handle_friend_decline(P2PConn *conn, cJSON *root)
 
 static void handle_friend_cancel(P2PConn *conn, cJSON *root)
 {
+    (void)root;
     if (!conn)
         return;
-    int request_id = json_int(root, "requestId", 0);
-    cJSON *incoming = ensure_array(g_store, "incoming");
-    cJSON *pending = request_id > 0 ? request_find(incoming, request_id) : NULL;
-    if (!pending)
-        pending = friend_entry_find(incoming, conn->user_id);
+    cJSON *list = ensure_array(g_store, "incoming");
+    cJSON *pending = request_of_conn(list, conn);
     if (pending) {
-        array_remove_pointer(incoming, pending);
+        array_remove_pointer(list, pending);
         g_store_dirty = true;
         g_event_flags |= P2P_EVENT_FRIENDS;
         save_store();
@@ -5063,14 +5887,14 @@ static void handle_friend_cancel(P2PConn *conn, cJSON *root)
 
 static void handle_friend_remove(P2PConn *conn, cJSON *root)
 {
-    if (!conn)
+    (void)root;
+    if (!conn || !conn_is_friend(conn))
         return;
-    int uid = json_int(root, "userId", conn->user_id);
     cJSON *friends = ensure_array(g_store, "friends");
-    cJSON *entry = friend_entry_find(friends, uid);
+    cJSON *entry = friend_entry_find(friends, conn->user_id);
     if (entry) {
         array_remove_pointer(friends, entry);
-        dm_set_hidden(uid, true);
+        dm_set_hidden(conn->user_id, true);
         g_store_dirty = true;
         g_event_flags |= P2P_EVENT_FRIENDS;
         save_store();
@@ -5275,6 +6099,7 @@ typedef struct FriendQrInfo {
     char host[64];
     int port;
     char token[64];
+    char pub_b64[48]; /* standard base64 of the X25519 identity key */
 } FriendQrInfo;
 
 static bool is_ipv4_literal(const char *text)
@@ -5455,6 +6280,14 @@ static bool parse_friend_qr_payload(const char *payload, FriendQrInfo *info)
                    strcasecmp(key, "inviteToken") == 0) {
             copy_text(info->token, sizeof(info->token), value);
         }
+        if (strcasecmp(key, "pk") == 0 && strlen(value) == 43) {
+            /* base64url without padding -> standard base64 */
+            for (int i = 0; i < 43; ++i)
+                info->pub_b64[i] = value[i] == '-' ? '+'
+                                   : value[i] == '_' ? '/' : value[i];
+            info->pub_b64[43] = '=';
+            info->pub_b64[44] = '\0';
+        }
         if (!amp)
             break;
         cursor = amp + 1;
@@ -5495,10 +6328,19 @@ static bool format_friend_qr_payload(char *out, size_t out_size,
     char color_part[24] = "";
     if (accent_color && accent_color[0] == '#' && strlen(accent_color) == 7)
         snprintf(color_part, sizeof(color_part), "&c=%s", accent_color);
+    ensure_e2ee_keypair();
+    if (strlen(g_e2ee_pub_b64) != 44)
+        return false;
+    char pk[44];
+    for (int i = 0; i < 43; ++i) {
+        char c = g_e2ee_pub_b64[i];
+        pk[i] = c == '+' ? '-' : c == '/' ? '_' : c;
+    }
+    pk[43] = '\0';
     int written = snprintf(
-        out, out_size, "aroma://friend?v=1&p=%s&u=%d%s%s%s%s%s&k=%s",
+        out, out_size, "aroma://friend?v=1&p=%s&u=%d%s%s%s%s%s&k=%s&pk=%s",
         g_self_peer_id, g_self_user_id, name_part, user_part, about_part,
-        color_part, host_part, token);
+        color_part, host_part, token, pk);
     return written > 0 && (size_t)written < out_size && (size_t)written <= 210;
 }
 
@@ -5559,8 +6401,10 @@ static bool build_friend_qr_payload(char *out, size_t out_size)
     if (format_friend_qr_payload(out, out_size, encoded_name, "", "", accent,
                                  host, port))
         return true;
-    return format_friend_qr_payload(out, out_size, "", "", "", accent, host,
-                                    port);
+    if (format_friend_qr_payload(out, out_size, "", "", "", accent, host,
+                                 port))
+        return true;
+    return format_friend_qr_payload(out, out_size, "", "", "", "", host, port);
 }
 
 static void derive_username(const char *email, const char *display_name,
@@ -5628,25 +6472,13 @@ static void default_display_name(const char *email, char *out, size_t out_size)
 
 static unsigned long long device_fingerprint(void)
 {
-    char raw[128] = "";
-#if !defined(__EMSCRIPTEN__)
-    FILE *f = fopen("/etc/machine-id", "r");
-    if (!f)
-        f = fopen("/var/lib/dbus/machine-id", "r");
-    if (f) {
-        if (!fgets(raw, sizeof(raw), f))
-            raw[0] = '\0';
-        fclose(f);
-    }
-#endif
-    if (!raw[0])
-        random_hex(raw, sizeof(raw), 16);
-    unsigned long long h = 14695981039346656037ULL;
-    for (const char *s = "aroma-device:"; *s; ++s)
-        h = (h ^ (unsigned char)*s) * 1099511628211ULL;
-    for (const char *s = raw; *s && *s != '\n'; ++s)
-        h = (h ^ (unsigned char)*s) * 1099511628211ULL;
-    return h & 0xffffffffffffULL;
+    /* Random per identity, so accounts on one machine cannot be linked. */
+    unsigned char b[6] = {0};
+    (void)e2ee_random_bytes(b, sizeof(b));
+    unsigned long long h = 0;
+    for (int i = 0; i < 6; ++i)
+        h = h << 8 | b[i];
+    return h;
 }
 
 
@@ -5786,6 +6618,76 @@ static cJSON *api_guilds_get(void)
     }
     cJSON_AddItemToObject(root, "guilds", guilds);
     return root;
+}
+
+#define P2P_CHANNELS_TOTAL 64 /* the UI loads at most CHANNEL_LIMIT */
+
+static cJSON *api_channel_create(P2PClient *client, int guild_id,
+                                 const cJSON *body)
+{
+    cJSON *guild = guild_find(guild_id);
+    if (!guild) {
+        set_error(client, "Server not found.");
+        return NULL;
+    }
+    if (!jbool(guild, "owner", false)) {
+        set_error(client, "Only the server owner can add channels.");
+        return NULL;
+    }
+    char name[64];
+    trim_copy(name, sizeof(name), jstr(body, "name", ""));
+    if (strlen(name) < 2) {
+        set_error(client, "Channel names need at least 2 characters.");
+        return NULL;
+    }
+    bool is_voice = strcmp(jstr(body, "kind", "text"), "voice") == 0;
+    cJSON *channels = ensure_array(guild, "channels");
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, channels)
+        if (!strcasecmp(jstr(item, "name", ""), name) &&
+            (strcmp(jstr(item, "kind", "text"), "voice") == 0) == is_voice) {
+            set_error(client, "This server already has that channel.");
+            return NULL;
+        }
+    int total = cJSON_GetArraySize(ensure_array(g_store, "dms"));
+    cJSON_ArrayForEach(item, ensure_array(g_store, "guilds"))
+        total += cJSON_GetArraySize(
+            cJSON_GetObjectItemCaseSensitive(item, "channels"));
+    if (total >= P2P_CHANNELS_TOTAL) {
+        set_error(client, "You have reached the channel limit.");
+        return NULL;
+    }
+    cJSON *channel = cJSON_CreateObject();
+    if (!channel) {
+        set_error(client, "Out of memory creating the channel.");
+        return NULL;
+    }
+    int id = server_new_id();
+    cJSON_AddNumberToObject(channel, "id", id);
+    cJSON_AddNumberToObject(channel, "guildId", guild_id);
+    cJSON_AddStringToObject(channel, "name", name);
+    cJSON_AddStringToObject(channel, "topic", "");
+    cJSON_AddStringToObject(channel, "kind", is_voice ? "voice" : "text");
+    cJSON_AddStringToObject(channel, "category",
+                            is_voice ? "Voice Channels" : "Text Channels");
+    cJSON_AddNumberToObject(channel, "position", cJSON_GetArraySize(channels));
+    cJSON_AddNumberToObject(channel, "lastReadMessageId", 0);
+    cJSON_AddArrayToObject(channel, "messages");
+    cJSON_AddItemToArray(channels, channel);
+    save_store();
+
+    cJSON *sync = cJSON_CreateObject();
+    cJSON *payload = sync ? guild_payload(guild) : NULL;
+    if (payload) {
+        cJSON_AddStringToObject(sync, "type", "guild_sync");
+        cJSON_AddItemToObject(sync, "guild", payload);
+        broadcast_json(sync, NULL); /* only reaches members of this server */
+    }
+    cJSON_Delete(sync);
+
+    cJSON *out = cJSON_CreateObject();
+    cJSON_AddNumberToObject(out, "id", id);
+    return out;
 }
 
 static cJSON *api_guild_create(P2PClient *client, const cJSON *body)
@@ -6546,15 +7448,25 @@ static cJSON *api_friend_qr_add(P2PClient *client, const cJSON *body)
         return NULL;
     }
 
+    uint8_t pub[E2EE_KEY_LEN + 4];
+    if (e2ee_base64_decode(info.pub_b64, pub, sizeof(pub)) != E2EE_KEY_LEN) {
+        set_error(client, "This code has no security key. Ask for a new one.");
+        return NULL;
+    }
     cJSON *known_peers = ensure_array(g_store, "knownPeers");
     cJSON *known = NULL;
     cJSON *it = NULL;
     cJSON_ArrayForEach(it, known_peers) {
-        if (strcmp(jstr(it, "peerId", ""), info.peer_id) == 0 ||
-            json_int(it, "userId", 0) == info.user_id) {
-            known = it;
-            break;
+        bool same_peer = strcmp(jstr(it, "peerId", ""), info.peer_id) == 0;
+        const char *pinned = jstr(it, "pinnedPub", "");
+        if ((!same_peer && json_int(it, "userId", 0) == info.user_id) ||
+            (same_peer && pinned[0] && strcmp(pinned, info.pub_b64) != 0)) {
+            set_error(client, "This code conflicts with a contact you already "
+                              "know. Do not trust it without checking.");
+            return NULL;
         }
+        if (same_peer)
+            known = it;
     }
     if (!known) {
         known = cJSON_CreateObject();
@@ -6565,6 +7477,10 @@ static cJSON *api_friend_qr_add(P2PClient *client, const cJSON *body)
         cJSON_AddStringToObject(known, "peerId", info.peer_id);
         cJSON_AddItemToArray(known_peers, known);
     }
+    char fp[24];
+    e2ee_key_fingerprint(pub, fp, sizeof(fp));
+    jset_str(known, "pinnedPub", info.pub_b64);
+    jset_str(known, "pinnedFp", fp);
     jset_str(known, "peerId", info.peer_id);
     jset_int(known, "userId", info.user_id);
     if (info.display_name[0])
@@ -6636,7 +7552,7 @@ static cJSON *api_friend_qr_add(P2PClient *client, const cJSON *body)
     cJSON_AddStringToObject(user, "peerId", info.peer_id);
 
     cJSON *incoming = ensure_array(g_store, "incoming");
-    cJSON *incoming_entry = friend_entry_find(incoming, info.user_id);
+    cJSON *incoming_entry = request_find_user(incoming, info.user_id);
     if (incoming_entry) {
         int request_id = json_int(incoming_entry, "remoteId",
                                   json_int(incoming_entry, "id", 0));
@@ -6667,7 +7583,7 @@ static cJSON *api_friend_qr_add(P2PClient *client, const cJSON *body)
     }
 
     cJSON *outgoing = ensure_array(g_store, "outgoing");
-    cJSON *outgoing_entry = friend_entry_find(outgoing, info.user_id);
+    cJSON *outgoing_entry = request_find_user(outgoing, info.user_id);
     if (outgoing_entry) {
         cJSON_DeleteItemFromObjectCaseSensitive(outgoing_entry, "user");
         cJSON_AddItemToObject(outgoing_entry, "user", cJSON_Duplicate(user, true));
@@ -6788,7 +7704,7 @@ static cJSON *api_friend_request_create(P2PClient *client, const cJSON *body)
         return NULL;
     }
     cJSON *incoming = ensure_array(g_store, "incoming");
-    cJSON *incoming_entry = friend_entry_find(incoming, target_uid);
+    cJSON *incoming_entry = request_find_user(incoming, target_uid);
     if (incoming_entry) {
         int request_id = json_int(incoming_entry, "remoteId",
                                   json_int(incoming_entry, "id", 0));
@@ -6813,7 +7729,7 @@ static cJSON *api_friend_request_create(P2PClient *client, const cJSON *body)
         return out;
     }
     cJSON *outgoing = ensure_array(g_store, "outgoing");
-    if (friend_entry_find(outgoing, target_uid)) {
+    if (request_find_user(outgoing, target_uid)) {
         cJSON_Delete(user);
         set_error(client, "Friend request is already pending.");
         return NULL;
@@ -7225,6 +8141,9 @@ cJSON *p2p_request(P2PClient *client, const char *method, const char *path,
             return api_guilds_get();
         if (n == 2 && method_is(method, "POST"))
             return api_guild_create(client, body);
+        if (n == 4 && strcmp(tok[3], "channels") == 0 &&
+            method_is(method, "POST"))
+            return api_channel_create(client, parse_int_token(tok[2]), body);
         if (n == 4 && strcmp(tok[3], "members") == 0 &&
             method_is(method, "GET")) {
             int guild_id = parse_int_token(tok[2]);
@@ -7418,12 +8337,16 @@ static cJSON *upload_file(P2PClient *client, const char *file_path,
               "Attachments need local file access; use the Linux or Android app.");
     return NULL;
 #else
-    size_t size = 0;
-    char *data = read_whole_file(file_path, &size);
-    if (!data) {
+    struct stat st;
+    if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode)) {
         set_error(client, "Could not read that file.");
         return NULL;
     }
+    if (st.st_size > FILE_MAX) {
+        set_error(client, "Files can be at most 100 MB.");
+        return NULL;
+    }
+    size_t size = (size_t)st.st_size;
     char filename[96];
     sanitize_filename(as_name ? as_name : file_path, filename, sizeof(filename));
 
@@ -7431,7 +8354,6 @@ static cJSON *upload_file(P2PClient *client, const char *file_path,
     char dir[600];
     snprintf(dir, sizeof(dir), "%s/attachments", g_data_dir);
     if (!mkdir_p(dir)) {
-        free(data);
         set_error(client, "Could not create the local attachments folder.");
         return NULL;
     }
@@ -7439,12 +8361,10 @@ static cJSON *upload_file(P2PClient *client, const char *file_path,
     snprintf(stored_name, sizeof(stored_name), "%d_%s", id, filename);
     char dest[800];
     snprintf(dest, sizeof(dest), "%s/%s", dir, stored_name);
-    if (!write_whole_file(dest, data, size)) {
-        free(data);
+    if (!att_convert(file_path, dest, true)) {
         set_error(client, "Could not save the attachment locally.");
         return NULL;
     }
-    free(data);
 
     const char *content_type = guess_content_type(filename);
     cJSON *entry = cJSON_CreateObject();
@@ -7492,6 +8412,9 @@ bool p2p_connect(P2PClient *client)
     client->ready = false;
     load_local_state();
     ensure_store_shape();
+    att_sweep("open", true);
+    att_sweep("attachments", false);
+    att_sweep("downloads", false);
     if (g_identity) {
         sync_self_from_identity();
         ensure_friend_token();
@@ -7516,8 +8439,105 @@ void p2p_set_busy_hook(P2PBusyHook hook)
     g_busy_hook = hook;
 }
 
+bool p2p_get_peer_id_by_user_id(int user_id, char *out, size_t out_size)
+{
+    if (out && out_size > 0)
+        out[0] = '\0';
+    if (user_id < 1 || !out || out_size == 0)
+        return false;
+    for (int i = 0; i < P2P_MAX_PEERS; ++i) {
+        if (g_peers[i].used && g_peers[i].user_id == user_id &&
+            g_peers[i].peer_id[0]) {
+            copy_text(out, out_size, g_peers[i].peer_id);
+            return true;
+        }
+    }
+    if (g_store) {
+        cJSON *friends = ensure_array(g_store, "friends");
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, friends) {
+            if (json_int(it, "id", 0) == user_id ||
+                json_int(it, "userId", 0) == user_id) {
+                const char *pid = jstr(it, "peerId", "");
+                if (pid[0]) {
+                    copy_text(out, out_size, pid);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool p2p_get_peer_fingerprint(const char *peer_id,
+                              char *out_fp, size_t out_fp_size,
+                              bool *out_verified)
+{
+    if (out_fp && out_fp_size > 0)
+        out_fp[0] = '\0';
+    if (out_verified)
+        *out_verified = false;
+    if (!peer_id || !is_valid_peer_id(peer_id) || !g_store)
+        return false;
+    cJSON *known = ensure_array(g_store, "knownPeers");
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, known) {
+        if (strcmp(jstr(it, "peerId", ""), peer_id) == 0) {
+            const char *fp = jstr(it, "pinnedFp", "");
+            if (!fp[0]) {
+                const char *pub_b64 = jstr(it, "pinnedPub", "");
+                uint8_t pub[E2EE_KEY_LEN + 4];
+                if (pub_b64[0] &&
+                    e2ee_base64_decode(pub_b64, pub, sizeof(pub)) == E2EE_KEY_LEN) {
+                    char computed[24];
+                    e2ee_key_fingerprint(pub, computed, sizeof(computed));
+                    jset_str(it, "pinnedFp", computed);
+                    save_store();
+                    if (out_fp && out_fp_size > 0)
+                        copy_text(out_fp, out_fp_size, computed);
+                    if (out_verified)
+                        *out_verified = jbool(it, "verified", false);
+                    return true;
+                }
+                return false;
+            }
+            if (out_fp && out_fp_size > 0)
+                copy_text(out_fp, out_fp_size, fp);
+            if (out_verified)
+                *out_verified = jbool(it, "verified", false);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool p2p_verify_peer_fingerprint(const char *peer_id, const char *expected_fp)
+{
+    if (!peer_id || !is_valid_peer_id(peer_id) || !expected_fp ||
+        strlen(expected_fp) != 16 || !g_store)
+        return false;
+    cJSON *known = ensure_array(g_store, "knownPeers");
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, known) {
+        if (strcmp(jstr(it, "peerId", ""), peer_id) == 0) {
+            char current_fp[24] = "";
+            if (!p2p_get_peer_fingerprint(peer_id, current_fp,
+                                          sizeof(current_fp), NULL))
+                return false;
+            if (!e2ee_ct_equal((const uint8_t *)current_fp,
+                               (const uint8_t *)expected_fp, 16))
+                return false;
+            jset_bool(it, "verified", true);
+            save_store();
+            return true;
+        }
+    }
+    return false;
+}
+
 void p2p_shutdown(P2PClient *client)
 {
+    att_sweep("open", true);
     nat_close();
 #if !defined(__EMSCRIPTEN__)
     writer_stop();
@@ -7675,6 +8695,15 @@ bool p2p_factory_reset(P2PClient *client)
                  g_data_dir);
         unlink(path);
 
+        /* received files and readable copies must not survive a reset */
+        const char *extra[] = {"downloads", "open"};
+        for (int i = 0; i < 2; ++i) {
+            char extra_dir[600];
+            att_sweep(extra[i], true);
+            snprintf(extra_dir, sizeof(extra_dir), "%s/%s", g_data_dir, extra[i]);
+            rmdir(extra_dir);
+        }
+
         char attach_dir[600];
         snprintf(attach_dir, sizeof(attach_dir), "%s/attachments", g_data_dir);
         {
@@ -7789,7 +8818,7 @@ int p2p_forward_message(P2PClient *client, int source_channel, int message_id,
             if (!copy) {
                 cJSON_Delete(body);
                 set_error(client,
-                          "Could not copy the file (the limit is 32 MB).");
+                          "Could not copy the file (the limit is 100 MB).");
                 return -1;
             }
             id = json_int(copy, "id", 0);

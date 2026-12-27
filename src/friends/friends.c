@@ -413,10 +413,124 @@ static bool on_friend_cancel(AromaNode *node, void *user_data)
 }
 
 
+#include "p2p.h"
+
+static char s_verify_peer_id[64];
+static char s_verify_peer_fp[24];
+static bool s_verify_mode;
+
+static void format_safety_number(const char *fp, char *out, size_t out_size)
+{
+    if (!out || out_size == 0)
+        return;
+    out[0] = '\0';
+    if (!fp || strlen(fp) != 16)
+        return;
+    snprintf(out, out_size, "%.4s %.4s %.4s %.4s",
+             fp, fp + 4, fp + 8, fp + 12);
+}
+
+static void show_friend_qr_payload(const char *payload);
+
+static const char *friend_display_name(int user_id)
+{
+    for (int i = 0; i < g.friend_count; ++i) {
+        if (g.friends[i].user_id == user_id && g.friends[i].name[0])
+            return g.friends[i].name;
+    }
+    return "Friend";
+}
+
+static bool on_friend_verify_clicked(AromaNode *node, void *user_data)
+{
+    (void)node;
+    FriendActionContext *ctx = (FriendActionContext *)user_data;
+    if (!ctx || ctx->user_id < 1)
+        return true;
+    const char *fname = friend_display_name(ctx->user_id);
+    char peer_id[64] = "";
+    char fp[24] = "";
+    bool verified = false;
+    if (!p2p_get_peer_id_by_user_id(ctx->user_id, peer_id, sizeof(peer_id)) ||
+        !p2p_get_peer_fingerprint(peer_id, fp, sizeof(fp), &verified)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "Open a chat with %.24s first to verify their key.", fname);
+        set_status(msg);
+        return true;
+    }
+    snprintf(s_verify_peer_id, sizeof(s_verify_peer_id), "%s", peer_id);
+    snprintf(s_verify_peer_fp, sizeof(s_verify_peer_fp), "%s", fp);
+    s_verify_mode = true;
+
+    char payload[128];
+    snprintf(payload, sizeof(payload), "ember-fp:%s:%s", peer_id, fp);
+    ringtone_stop();
+    close_sheets();
+    show_friend_qr_payload(payload);
+
+    char safety[32];
+    format_safety_number(fp, safety, sizeof(safety));
+    snprintf(s_friend_code, sizeof(s_friend_code), "%s", safety);
+    if (s_friend_qr_label) {
+        char line1[96];
+        snprintf(line1, sizeof(line1), "Safety #: %s", safety);
+        aroma_label_set_text(s_friend_qr_label, line1);
+        aroma_node_set_hidden(s_friend_qr_label, false);
+    }
+    if (s_friend_qr_label2) {
+        char line2[96];
+        snprintf(line2, sizeof(line2), "%.24s · %s", fname,
+                 verified ? "Verified" : "Unverified");
+        aroma_label_set_text(s_friend_qr_label2, line2);
+        aroma_node_set_hidden(s_friend_qr_label2, false);
+    }
+    if (s_friend_qr_hint) {
+        aroma_label_set_text(
+            s_friend_qr_hint,
+            verified ? "Matches your saved key. Tap below to copy."
+                     : "Compare these digits with your friend, then tap below.");
+        aroma_node_set_hidden(s_friend_qr_hint, false);
+    }
+    if (s_friend_qr_button)
+        aroma_button_set_label(s_friend_qr_button,
+                               verified ? "Copy safety number"
+                                        : "Mark as Verified");
+    if (s_friend_qr_sheet)
+        open_sheet(s_friend_qr_sheet);
+    set_status(verified ? "Friend identity is verified"
+                        : "Compare safety number with your friend");
+    return true;
+}
+
  bool on_copy_friend_code(AromaNode *node, void *user_data)
 {
     (void)node;
     (void)user_data;
+    if (s_verify_mode && s_verify_peer_id[0] && s_verify_peer_fp[0]) {
+        bool v_ok = p2p_verify_peer_fingerprint(s_verify_peer_id, s_verify_peer_fp);
+        (void)(s_friend_code[0] && copy_to_clipboard(s_friend_code));
+        s_verify_mode = false;
+        s_verify_peer_id[0] = '\0';
+        s_verify_peer_fp[0] = '\0';
+        if (s_friend_qr_label2)
+            aroma_label_set_text(s_friend_qr_label2,
+                                 v_ok ? "Status: Verified identity"
+                                      : "Status: Verification FAILED — key changed!");
+        if (s_friend_qr_hint)
+            aroma_label_set_text(s_friend_qr_hint,
+                                 v_ok ? "Verified! Safety number copied."
+                                      : "Warning: peer key no longer matches!");
+        if (s_friend_qr_button)
+            aroma_button_set_label(s_friend_qr_button,
+                                   v_ok ? "Copy safety number"
+                                        : "Key Changed");
+        set_status(v_ok ? "Friend identity verified and saved"
+                        : "SECURITY WARNING: peer key changed!");
+        rebuild_friends_list();
+        aroma_ui_request_redraw(NULL);
+        return true;
+    }
     bool ok = s_friend_code[0] && copy_to_clipboard(s_friend_code);
     if (s_friend_qr_hint) {
         aroma_label_set_text(s_friend_qr_hint,
@@ -616,6 +730,19 @@ static void show_friend_qr_payload(const char *payload)
         return;
     QrCode qr;
     if (!qr_code_encode_limited(payload, 10, &qr)) {
+        if (s_friend_qr_label) {
+            aroma_label_set_text(s_friend_qr_label, "QR unavailable for this code");
+            aroma_node_set_hidden(s_friend_qr_label, false);
+        }
+        if (s_friend_qr_label2) {
+            aroma_label_set_text(s_friend_qr_label2, "");
+            aroma_node_set_hidden(s_friend_qr_label2, true);
+        }
+        if (s_friend_qr_hint) {
+            aroma_label_set_text(s_friend_qr_hint,
+                                 "Use the text code or safety number below.");
+            aroma_node_set_hidden(s_friend_qr_hint, false);
+        }
         set_status("Could not create a QR code for this friend profile.");
         return;
     }
@@ -663,6 +790,11 @@ static void show_friend_qr_payload(const char *payload)
     }
     ringtone_stop();
     close_sheets();
+    s_verify_mode = false;
+    s_verify_peer_id[0] = '\0';
+    s_verify_peer_fp[0] = '\0';
+    if (s_friend_qr_button)
+        aroma_button_set_label(s_friend_qr_button, "Copy friend code");
     show_friend_qr_payload(payload);
     cJSON_Delete(result);
     if (s_friend_qr_sheet)
@@ -811,10 +943,10 @@ static void show_friend_qr_payload(const char *payload)
             g.friend_decline_contexts[i].request_id = entry->request_id;
             g.friend_decline_contexts[i].user_id = entry->user_id;
             add_icon_button(g.friends_list, AROMA_ICON_CHECK, "Accept request",
-                            accept_x, button_y, 44, on_friend_accept,
+                            accept_x, button_y, 48, on_friend_accept,
                             &g.friend_accept_contexts[i], BUTTON_TYPE_TONAL);
             add_icon_button(g.friends_list, AROMA_ICON_CLOSE, "Decline request",
-                            decline_x, button_y, 44, on_friend_decline,
+                            decline_x, button_y, 48, on_friend_decline,
                             &g.friend_decline_contexts[i],
                             BUTTON_TYPE_OUTLINED);
             y += incoming_height + 8;
@@ -831,38 +963,56 @@ static void show_friend_qr_payload(const char *payload)
                   8, y, LABEL_STYLE_LABEL_SMALL, g.body_font, COLOR_MUTED);
     for (int i = 0; i < g.friend_count; ++i) {
         FriendEntry *entry = &g.friends[i];
-        add_card(g.friends_list, 0, y, width, 64, COLOR_SURFACE, 10.0f);
+        add_card(g.friends_list, 0, y, width, 72, COLOR_SURFACE, 16.0f);
         char name[64];
         snprintf(name, sizeof(name), "%.24s", entry->name);
-        int text_x = 10;
+        int text_x = 16;
         if (width >= 320) {
-            add_avatar(g.friends_list, entry->name, 8, y + 12, 40,
+            add_avatar(g.friends_list, entry->name, 12, y + 16, 40,
                        entry->user_id);
-            text_x = 56;
+            text_x = 64;
         }
-        add_label(g.friends_list, name, text_x, y + 8,
+        add_label(g.friends_list, name, text_x, y + 14,
                   LABEL_STYLE_LABEL_SMALL, g.body_font, COLOR_TEXT);
-        char subtitle[90];
+        char subtitle[110];
+        char peer_id[64] = "";
+        char fp[24] = "";
+        bool verified = false;
+        bool has_fp = p2p_get_peer_id_by_user_id(entry->user_id, peer_id,
+                                                sizeof(peer_id)) &&
+                      p2p_get_peer_fingerprint(peer_id, fp, sizeof(fp), &verified);
+        const char *badge = has_fp ? (verified ? " · Verified" : " · Unverified") : "";
         if (entry->username[0])
-            snprintf(subtitle, sizeof(subtitle), "@%.24s · %.16s",
-                     entry->username, entry->presence);
+            snprintf(subtitle, sizeof(subtitle), "@%.20s · %.12s%s",
+                     entry->username, entry->presence, badge);
         else
-            snprintf(subtitle, sizeof(subtitle), "%.40s", entry->presence);
-        add_label(g.friends_list, subtitle, text_x, y + 30,
-                  LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
-        int message_x = width - 52;
-        int remove_x = message_x - 78;
+            snprintf(subtitle, sizeof(subtitle), "%.24s%s",
+                     entry->presence, badge);
+        add_label(g.friends_list, subtitle, text_x, y + 36,
+                  LABEL_STYLE_LABEL_SMALL, g.small_font,
+                  (has_fp && verified) ? COLOR_PRIMARY : COLOR_MUTED);
+        int message_x = width - 56;
+        int remove_w = width < 340 ? 58 : 72;
+        int verify_w = width < 340 ? 50 : 64;
+        int remove_x = message_x - (remove_w + 8);
+        int verify_x = remove_x - (verify_w + 8);
         g.friend_message_contexts[i].request_id = 0;
         g.friend_message_contexts[i].user_id = entry->user_id;
         g.friend_remove_contexts[i].request_id = 0;
         g.friend_remove_contexts[i].user_id = entry->user_id;
         add_icon_button(g.friends_list, AROMA_ICON_CHAT, "Message friend",
-                        message_x, y + 10, 44, on_friend_message,
+                        message_x, y + 12, 48, on_friend_message,
                         &g.friend_message_contexts[i], BUTTON_TYPE_TONAL);
-        add_button(g.friends_list, "Remove", remove_x, y + 10, 72, 44,
+        add_button(g.friends_list, "Remove", remove_x, y + 12, remove_w, 48,
                    on_friend_remove, &g.friend_remove_contexts[i],
                    BUTTON_TYPE_TEXT);
-        y += 72;
+        if (verify_x >= text_x + 48) {
+            add_button(g.friends_list, verified ? "Key" : "Verify",
+                       verify_x, y + 12, verify_w, 48,
+                       on_friend_verify_clicked, &g.friend_remove_contexts[i],
+                       BUTTON_TYPE_OUTLINED);
+        }
+        y += 80;
     }
     if (g.outgoing_count > 0) {
         if (g.friend_count == 0)
