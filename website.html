@@ -169,7 +169,7 @@ nav a[aria-current]::after{scale:1 1}
 <g class="o"><path transform="translate(0 24) scale(.025)" d="M160-400q0-116 71.5-225T428-811q17-11 34.5-.5T480-780v72q0 34 23.5 57t57.5 23q18 0 33.5-7.5T622-658q8-9 18-12.5t19 2.5q66 45 103.5 116T800-400q0 134-93 227T480-80q-134 0-227-93t-93-227Z"/></g><g class="c"><path transform="translate(0 24) scale(.025) translate(480 -190) scale(.55) translate(-480 190)" d="M480-418l92 90q18 18 28 41t10 49q0 53-38 90.5T480-110q-54 0-92-37.5T350-238q0-26 9.5-49t28.5-41l92-90Z"/></g></g></svg></div>
 <h1>Ember, a messenger that runs over Tor</h1>
 <p>Ember is a decentralized messenger that runs on the Tor network. Your messages are end-to-end encrypted, and the route they take is built to hide where you are.</p>
-<div class="row"><a class="btn" id="get" role="button" tabindex="0">Download</a><a class="btn tonal" href="#net"><span class="i">route</span>See how it works</a></div>
+<div class="row"><a class="btn" id="get" href="https://github.com/BinaryInkTN/Ember/releases/tag/0.0.1a">Download</a><a class="btn tonal" href="#net"><span class="i">route</span>See how it works</a></div>
 <p class="on" id="plat" aria-live="polite">Available on Linux and Android</p>
 </div>
 </section>
@@ -341,15 +341,14 @@ addEventListener('scroll',here,{passive:true});here();
 if(window.IntersectionObserver&&!matchMedia('(prefers-reduced-motion:reduce)').matches){
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.12});
 document.querySelectorAll('main section:not(.hero)>h2,main section:not(.hero)>p,.route,#how .card,.bento>.card,.secure>.card,.glide,#aroma .card').forEach((el,i)=>{el.classList.add('rv');el.style.transitionDelay=(i%3)*80+'ms';io.observe(el)})}
-// Put your GitHub releases page address between these quotes.
-const RELEASES='';
+const TAG='https://github.com/BinaryInkTN/Ember/releases/tag/0.0.1a',FILE='https://github.com/BinaryInkTN/Ember/releases/download/0.0.1a/';
 (function(){const ua=navigator.userAgent,b=document.getElementById('get'),note=document.getElementById('plat');
 const os=/Android/i.test(ua)?'Android':/Linux/i.test(ua)&&!/CrOS/.test(ua)?'Linux':'';
-if(os){b.textContent='Download for '+os;note.textContent=os=='Android'?'APK. Also available for Linux.':'deb, AppImage or tar. Also available for Android.'}
-else note.textContent='Available on Linux and Android. There is no version for your device yet.';
-if(RELEASES){b.href=RELEASES;b.target='_blank';b.rel='noopener';return}
-const soon=()=>{note.textContent='The download link isn’t live yet.'};
-b.onclick=soon;b.onkeydown=e=>{if(e.key=='Enter'||e.key==' '){e.preventDefault();soon()}}})();
+const a=(f,t)=>`<a href="${FILE+f}">${t}</a>`,apk='ember-0.0.1.apk';
+const linux=[a('Ember-0.1.0-x86_64.AppImage','AppImage'),a('ember_0.1.0_amd64.deb','deb (Debian, Ubuntu)'),a('Ember-0.1.0-x86_64.tar.gz','tar.gz')].join(' \u00b7 ');
+if(os=='Android'){b.textContent='Download APK';b.href=FILE+apk;note.innerHTML='For Linux (x86_64): '+linux}
+else if(os=='Linux'){b.textContent='Download AppImage';b.href=FILE+'Ember-0.1.0-x86_64.AppImage';note.innerHTML='Linux x86_64: '+linux+'<br>Android: '+a(apk,'APK')}
+else{b.textContent='Download';b.href=TAG;b.target='_blank';b.rel='noopener';note.innerHTML='Linux (x86_64): '+linux+'<br>Android: '+a(apk,'APK')}})();
 </script>
 </body>
 </html>
