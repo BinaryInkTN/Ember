@@ -553,6 +553,7 @@ void update_tor_status(bool force);
 void draw_qr_logo(uint8_t *rgba, int side, int symbol, int scale);
 void splash_close(void);
 bool splash_build(void);
+void splash_hide_background(void);
 void splash_tick(void);
 
 void set_auth_status(const char *text, bool error);

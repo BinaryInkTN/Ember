@@ -3,7 +3,7 @@
     "name": "Ember",
     "package": "com.binaryinktn.ember",
     "language": "c",
-    "version": "0.1.0",
+    "version": "0.0.1",
     "min_sdk": 24,
     "target_sdk": 34,
     "compile_sdk": 34
@@ -15,6 +15,11 @@
     "categories": "Utility;",
     "resources": [
       "tor-bundle/tor"
+    ],
+    "windows_resources": [
+      "tor-bundle-win/tor=>tor",
+      "tor-bundle-win/data=>data",
+      "tor-bundle-win/docs=>docs"
     ]
   },
   "build": {

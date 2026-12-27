@@ -272,6 +272,236 @@ void voice_note_play(const char *s, int from_ms)
     if (!play_joinable)
         atomic_store_explicit(&playing, false, memory_order_release);
 }
+#elif defined(_WIN32)
+#include "audio_devices.h"
+#include "win_audio.h"
+
+#include <opus.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <time.h>
+
+#define RATE 16000
+#define SAMPLES 320
+#define PACKET 80
+#define FRAMES (VOICE_NOTE_MAX_MS / 20)
+#define BYTES (FRAMES * (PACKET + 1))
+
+static const char B64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static pthread_t rec_thread;
+static atomic_bool rec_run, rec_full, playing, play_stop;
+static bool active;
+static unsigned char rec[BYTES], play[BYTES];
+static size_t rec_len, play_len;
+static pthread_t play_thread;
+static bool play_joinable;
+static atomic_int play_ms;
+static int play_from;
+static int rec_frames;
+
+static void *voice_record_win(void *arg)
+{
+    WinCapture *cap = (WinCapture *)arg;
+    int err = 0;
+    OpusEncoder *e = opus_encoder_create(RATE, 1, OPUS_APPLICATION_VOIP, &err);
+    if (e && err == OPUS_OK) {
+        opus_encoder_ctl(e, OPUS_SET_BITRATE(24000));
+        opus_encoder_ctl(e, OPUS_SET_COMPLEXITY(5));
+        opus_encoder_ctl(e, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    } else {
+        if (e)
+            opus_encoder_destroy(e);
+        e = NULL;
+    }
+    int16_t pcm[SAMPLES];
+    NoiseSuppressor *ns = ns_create(RATE);
+    while (e && cap &&
+           atomic_load_explicit(&rec_run, memory_order_acquire) &&
+           rec_frames < FRAMES) {
+        size_t got = win_audio_capture_read(cap, pcm, SAMPLES, 100);
+        if (!atomic_load_explicit(&rec_run, memory_order_acquire))
+            break;
+        if (got < SAMPLES)
+            continue;
+        ns_process(ns, pcm, SAMPLES);
+        if (rec_len + 1 + PACKET > BYTES)
+            break;
+        int n = opus_encode(e, pcm, SAMPLES, rec + rec_len + 1, PACKET);
+        if (n <= 0)
+            break;
+        rec[rec_len] = (unsigned char)n;
+        rec_len += (size_t)n + 1;
+        ++rec_frames;
+    }
+    ns_destroy(ns);
+    if (e)
+        opus_encoder_destroy(e);
+    if (cap)
+        win_audio_capture_close(cap);
+    atomic_store_explicit(&rec_full, true, memory_order_release);
+    return NULL;
+}
+
+bool voice_note_start(void)
+{
+    if (active)
+        return false;
+    WinCapture *cap = win_audio_capture_open(
+        RATE, 1, audio_input_selected_index(), SAMPLES);
+    if (!cap)
+        return false;
+    rec_len = 0;
+    rec_frames = 0;
+    atomic_store_explicit(&rec_full, false, memory_order_release);
+    atomic_store_explicit(&rec_run, true, memory_order_release);
+    if (pthread_create(&rec_thread, NULL, voice_record_win, cap) != 0) {
+        atomic_store_explicit(&rec_run, false, memory_order_release);
+        win_audio_capture_close(cap);
+        return false;
+    }
+    active = true;
+    return true;
+}
+
+bool voice_note_recording(void) { return active; }
+bool voice_note_full(void)
+{
+    return active && atomic_load_explicit(&rec_full, memory_order_acquire);
+}
+
+char *voice_note_stop(int *ms)
+{
+    if (!active)
+        return NULL;
+    atomic_store_explicit(&rec_run, false, memory_order_release);
+    pthread_join(rec_thread, NULL);
+    active = false;
+    if (ms)
+        *ms = rec_frames * 20;
+    if (rec_frames < 15) {
+        rec_len = 0;
+        rec_frames = 0;
+        return NULL;
+    }
+    char *out = malloc((rec_len + 2) / 3 * 4 + 1);
+    if (!out)
+        return NULL;
+    char *o = out;
+    for (size_t i = 0; i < rec_len; i += 3) {
+        uint32_t v = (uint32_t)rec[i] << 16;
+        if (i + 1 < rec_len)
+            v |= (uint32_t)rec[i + 1] << 8;
+        if (i + 2 < rec_len)
+            v |= rec[i + 2];
+        *o++ = B64[v >> 18];
+        *o++ = B64[(v >> 12) & 63];
+        *o++ = i + 1 < rec_len ? B64[(v >> 6) & 63] : '=';
+        *o++ = i + 2 < rec_len ? B64[v & 63] : '=';
+    }
+    *o = '\0';
+    return out;
+}
+
+void voice_note_cancel(void) { free(voice_note_stop(NULL)); }
+
+static void *voice_playback_win(void *arg)
+{
+    (void)arg;
+    int err = 0;
+    OpusDecoder *d = opus_decoder_create(RATE, 1, &err);
+    if (d && err != OPUS_OK) {
+        opus_decoder_destroy(d);
+        d = NULL;
+    }
+    WinPlayback *pb =
+        d ? win_audio_play_open(RATE, 1, audio_output_selected_index()) : NULL;
+    int16_t pcm[SAMPLES];
+    int ms = 0;
+    for (size_t i = 0;
+         d && pb && !atomic_load_explicit(&play_stop, memory_order_acquire) &&
+         i < play_len;
+         i += (size_t)play[i] + 1) {
+        if (play[i] == 0 || i + 1 + play[i] > play_len)
+            break;
+        ms += 20;
+        if (ms <= play_from)
+            continue;
+        int n = opus_decode(d, play + i + 1, play[i], pcm, SAMPLES, 0);
+        if (n <= 0)
+            break;
+        if (!win_audio_play_write(pb, pcm, (size_t)n))
+            break;
+        int pos = ms - 100;
+        if (pos < play_from)
+            pos = play_from;
+        atomic_store_explicit(&play_ms, pos, memory_order_release);
+    }
+    if (pb) {
+        if (atomic_load_explicit(&play_stop, memory_order_acquire))
+            win_audio_play_flush(pb);
+        else
+            win_audio_play_drain(pb);
+        win_audio_play_close(pb);
+    }
+    if (d)
+        opus_decoder_destroy(d);
+    atomic_store_explicit(&playing, false, memory_order_release);
+    return NULL;
+}
+
+void voice_note_halt(void)
+{
+    if (!play_joinable)
+        return;
+    atomic_store_explicit(&play_stop, true, memory_order_release);
+    pthread_join(play_thread, NULL);
+    play_joinable = false;
+    atomic_store_explicit(&playing, false, memory_order_release);
+}
+
+bool voice_note_playing(void)
+{
+    return atomic_load_explicit(&playing, memory_order_acquire);
+}
+
+int voice_note_position(void)
+{
+    return atomic_load_explicit(&play_ms, memory_order_acquire);
+}
+
+void voice_note_play(const char *s, int from_ms)
+{
+    voice_note_halt();
+    if (!s)
+        return;
+    uint32_t v = 0;
+    play_len = 0;
+    int bits = 0;
+    for (; *s && *s != '=' && play_len < BYTES; ++s) {
+        const char *p = strchr(B64, *s);
+        if (!p)
+            return;
+        v = (v << 6) | (uint32_t)(p - B64);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            play[play_len++] = (unsigned char)(v >> bits);
+        }
+    }
+    if (play_len == 0)
+        return;
+    atomic_store_explicit(&play_stop, false, memory_order_release);
+    play_from = from_ms > 0 ? from_ms : 0;
+    atomic_store_explicit(&play_ms, play_from, memory_order_release);
+    atomic_store_explicit(&playing, true, memory_order_release);
+    play_joinable =
+        pthread_create(&play_thread, NULL, voice_playback_win, NULL) == 0;
+    if (!play_joinable)
+        atomic_store_explicit(&playing, false, memory_order_release);
+}
 #elif !defined(__EMSCRIPTEN__) && !defined(_WIN32)
 #include <dlfcn.h>
 #include <pthread.h>

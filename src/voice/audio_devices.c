@@ -320,6 +320,244 @@ void audio_output_cycle(void)
     pthread_mutex_unlock(&g_dev_lock);
 }
 
+#elif defined(_WIN32)
+#include <windows.h>
+#include <mmsystem.h>
+#include <pthread.h>
+
+#define MAX_AUDIO_DEVS 16
+
+typedef struct {
+    char name[256];
+    char desc[128];
+} AudioDev;
+
+static pthread_mutex_t g_dev_lock = PTHREAD_MUTEX_INITIALIZER;
+static AudioDev g_inputs[MAX_AUDIO_DEVS];
+static int g_input_count;
+static int g_input_idx = -1;
+static AudioDev g_outputs[MAX_AUDIO_DEVS];
+static int g_output_count;
+static int g_output_idx = -1;
+
+static void copy_str(char *dst, size_t sz, const char *src)
+{
+    if (!dst || sz == 0)
+        return;
+    snprintf(dst, sz, "%s", src ? src : "");
+}
+
+static void refresh_devices_win(void)
+{
+    AudioDev new_inputs[MAX_AUDIO_DEVS];
+    AudioDev new_outputs[MAX_AUDIO_DEVS];
+    memset(new_inputs, 0, sizeof(new_inputs));
+    memset(new_outputs, 0, sizeof(new_outputs));
+    int in_count = 0, out_count = 0;
+
+    UINT in_n = waveInGetNumDevs();
+    for (UINT i = 0; i < in_n && in_count < MAX_AUDIO_DEVS; ++i) {
+        WAVEINCAPSA caps;
+        memset(&caps, 0, sizeof(caps));
+        char generic[64];
+        snprintf(generic, sizeof(generic), "Microphone %u", (unsigned)(i + 1));
+        bool have = waveInGetDevCapsA((UINT_PTR)i, &caps, sizeof(caps)) ==
+                    MMSYSERR_NOERROR;
+        char desc[128];
+        copy_str(desc, sizeof(desc),
+                 have && caps.szPname[0] ? caps.szPname : generic);
+        snprintf(new_inputs[in_count].name, sizeof(new_inputs[0].name),
+                 "wavein:%u", (unsigned)i);
+        copy_str(new_inputs[in_count].desc, sizeof(new_inputs[0].desc), desc);
+        in_count++;
+    }
+
+    UINT out_n = waveOutGetNumDevs();
+    for (UINT i = 0; i < out_n && out_count < MAX_AUDIO_DEVS; ++i) {
+        WAVEOUTCAPSA caps;
+        memset(&caps, 0, sizeof(caps));
+        char generic[64];
+        snprintf(generic, sizeof(generic), "Speakers %u", (unsigned)(i + 1));
+        bool have = waveOutGetDevCapsA((UINT_PTR)i, &caps, sizeof(caps)) ==
+                    MMSYSERR_NOERROR;
+        char desc[128];
+        copy_str(desc, sizeof(desc),
+                 have && caps.szPname[0] ? caps.szPname : generic);
+        snprintf(new_outputs[out_count].name, sizeof(new_outputs[0].name),
+                 "waveout:%u", (unsigned)i);
+        copy_str(new_outputs[out_count].desc, sizeof(new_outputs[0].desc), desc);
+        out_count++;
+    }
+
+    pthread_mutex_lock(&g_dev_lock);
+    char prev_in[256] = "";
+    char prev_out[256] = "";
+    if (g_input_idx >= 0 && g_input_idx < g_input_count)
+        copy_str(prev_in, sizeof(prev_in), g_inputs[g_input_idx].name);
+    if (g_output_idx >= 0 && g_output_idx < g_output_count)
+        copy_str(prev_out, sizeof(prev_out), g_outputs[g_output_idx].name);
+
+    g_input_count = in_count;
+    memcpy(g_inputs, new_inputs, sizeof(g_inputs));
+    g_output_count = out_count;
+    memcpy(g_outputs, new_outputs, sizeof(g_outputs));
+
+    g_input_idx = -1;
+    if (prev_in[0]) {
+        for (int i = 0; i < g_input_count; ++i)
+            if (strcmp(g_inputs[i].name, prev_in) == 0) {
+                g_input_idx = i;
+                break;
+            }
+    }
+    g_output_idx = -1;
+    if (prev_out[0]) {
+        for (int i = 0; i < g_output_count; ++i)
+            if (strcmp(g_outputs[i].name, prev_out) == 0) {
+                g_output_idx = i;
+                break;
+            }
+    }
+    pthread_mutex_unlock(&g_dev_lock);
+}
+
+void audio_devices_refresh(void) { refresh_devices_win(); }
+void audio_devices_refresh_async(void) { refresh_devices_win(); }
+
+int audio_input_count(void)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    int c = g_input_count;
+    pthread_mutex_unlock(&g_dev_lock);
+    return c;
+}
+
+int audio_input_selected_index(void)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    int idx = (g_input_idx >= 0 && g_input_idx < g_input_count) ? g_input_idx : -1;
+    pthread_mutex_unlock(&g_dev_lock);
+    return idx;
+}
+
+const char *audio_input_desc_at(int index)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    const char *res = (index >= 0 && index < g_input_count)
+                          ? g_inputs[index].desc
+                          : "System default";
+    pthread_mutex_unlock(&g_dev_lock);
+    return res;
+}
+
+void audio_input_select(int index)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    g_input_idx = (index >= 0 && index < g_input_count) ? index : -1;
+    pthread_mutex_unlock(&g_dev_lock);
+}
+
+const char *audio_input_selected_name(void)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    const char *res = (g_input_idx >= 0 && g_input_idx < g_input_count)
+                          ? g_inputs[g_input_idx].name
+                          : NULL;
+    pthread_mutex_unlock(&g_dev_lock);
+    return res;
+}
+
+const char *audio_input_selected_desc(void)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    const char *res = (g_input_idx >= 0 && g_input_idx < g_input_count)
+                          ? g_inputs[g_input_idx].desc
+                          : "System default";
+    pthread_mutex_unlock(&g_dev_lock);
+    return res;
+}
+
+void audio_input_cycle(void)
+{
+    refresh_devices_win();
+    pthread_mutex_lock(&g_dev_lock);
+    if (g_input_count == 0) {
+        g_input_idx = -1;
+    } else {
+        g_input_idx++;
+        if (g_input_idx >= g_input_count)
+            g_input_idx = -1;
+    }
+    pthread_mutex_unlock(&g_dev_lock);
+}
+
+int audio_output_count(void)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    int c = g_output_count;
+    pthread_mutex_unlock(&g_dev_lock);
+    return c;
+}
+
+int audio_output_selected_index(void)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    int idx = (g_output_idx >= 0 && g_output_idx < g_output_count) ? g_output_idx : -1;
+    pthread_mutex_unlock(&g_dev_lock);
+    return idx;
+}
+
+const char *audio_output_desc_at(int index)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    const char *res = (index >= 0 && index < g_output_count)
+                          ? g_outputs[index].desc
+                          : "System default";
+    pthread_mutex_unlock(&g_dev_lock);
+    return res;
+}
+
+void audio_output_select(int index)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    g_output_idx = (index >= 0 && index < g_output_count) ? index : -1;
+    pthread_mutex_unlock(&g_dev_lock);
+}
+
+const char *audio_output_selected_name(void)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    const char *res = (g_output_idx >= 0 && g_output_idx < g_output_count)
+                          ? g_outputs[g_output_idx].name
+                          : NULL;
+    pthread_mutex_unlock(&g_dev_lock);
+    return res;
+}
+
+const char *audio_output_selected_desc(void)
+{
+    pthread_mutex_lock(&g_dev_lock);
+    const char *res = (g_output_idx >= 0 && g_output_idx < g_output_count)
+                          ? g_outputs[g_output_idx].desc
+                          : "System default";
+    pthread_mutex_unlock(&g_dev_lock);
+    return res;
+}
+
+void audio_output_cycle(void)
+{
+    refresh_devices_win();
+    pthread_mutex_lock(&g_dev_lock);
+    if (g_output_count == 0) {
+        g_output_idx = -1;
+    } else {
+        g_output_idx++;
+        if (g_output_idx >= g_output_count)
+            g_output_idx = -1;
+    }
+    pthread_mutex_unlock(&g_dev_lock);
+}
+
 #else
 
 void audio_devices_refresh(void) {}

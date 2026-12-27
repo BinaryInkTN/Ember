@@ -20,6 +20,10 @@
 #include <aroma_android.h>
 #elif defined(__linux__)
 #include <dlfcn.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#include <wincrypt.h>
+#include <sddl.h>
 #endif
 
 #define VAULT_KEY_LEN 32U
@@ -74,6 +78,20 @@ static bool path_join(char *out, size_t out_size, const char *dir,
         return false;
     int n = snprintf(out, out_size, "%s/%s", dir, name);
     return n > 0 && (size_t)n < out_size;
+}
+
+static bool existing_encrypted_state_present(const char *dir)
+{
+    char p[700];
+    if (!path_join(p, sizeof(p), dir, "identity.key"))
+        return false;
+#if defined(_WIN32)
+    DWORD attr = GetFileAttributesA(p);
+    return attr != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return lstat(p, &st) == 0;
+#endif
 }
 
 #if !defined(_WIN32)
@@ -147,20 +165,6 @@ static bool read_file_bounded(const char *path, size_t max_len,
     *out = buf;
     *out_len = len;
     return true;
-}
-
-static bool existing_encrypted_state_present(const char *dir)
-{
-    char p[700];
-    if (!path_join(p, sizeof(p), dir, "identity.key"))
-        return false;
-#if defined(_WIN32)
-    DWORD attr = GetFileAttributesA(p);
-    return attr != INVALID_FILE_ATTRIBUTES;
-#else
-    struct stat st;
-    return lstat(p, &st) == 0;
-#endif
 }
 
 static bool write_file_atomic(const char *path, const uint8_t *data,
@@ -681,21 +685,20 @@ static bool windows_init_master(char *error, size_t error_size)
                       path, (unsigned long)GetCurrentProcessId(), hex);
     bool ok = tn > 0 && (size_t)tn < sizeof(tmp_path);
     if (ok) {
+        /* The vault lives under %LOCALAPPDATA%\aroma_community_chat, whose
+         * inherited ACL already restricts access to the current user.  An
+         * explicit custom SDDL using the OWNER RIGHTS SID rejects access on
+         * some Windows/Wine configurations (error 5) and made the encrypted
+         * store unavailable, so rely on the parent directory ACL instead. */
         SECURITY_ATTRIBUTES sa;
         memset(&sa, 0, sizeof(sa));
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = FALSE;
-        PSECURITY_DESCRIPTOR sd = NULL;
-        if (ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                "D:P(A;;FA;;;OW)(A;;FA;;;SY)", SDDL_REVISION_1, &sd, NULL)) {
-            sa.lpSecurityDescriptor = sd;
-        }
+        sa.lpSecurityDescriptor = NULL;
         HANDLE h = CreateFileA(tmp_path, GENERIC_WRITE, 0, &sa, CREATE_NEW,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH |
                                    FILE_FLAG_OPEN_REPARSE_POINT,
                                NULL);
-        if (sd)
-            LocalFree(sd);
         if (h == INVALID_HANDLE_VALUE) {
             ok = false;
         } else {
@@ -939,9 +942,9 @@ int vault_load_private(const char *data_dir, const char *name,
             return 0;
         return -1;
     }
-    bool ok = fseek(f, 0, SEEK_END) == 0;
-    long sz = ok ? ftell(f) : -1;
-    if (!ok || sz <= 0 || (uint64_t)sz > VAULT_MAX_FILE + VAULT_NONCE_LEN +
+    bool seek_ok = fseek(f, 0, SEEK_END) == 0;
+    long sz = seek_ok ? ftell(f) : -1;
+    if (!seek_ok || sz <= 0 || (uint64_t)sz > VAULT_MAX_FILE + VAULT_NONCE_LEN +
             VAULT_TAG_LEN || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
         return -1;

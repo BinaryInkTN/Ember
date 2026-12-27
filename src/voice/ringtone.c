@@ -9,7 +9,10 @@
 
 #ifdef __ANDROID__
 #include "android_audio.h"
-#elif !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#elif defined(_WIN32)
+#include "audio_devices.h"
+#include "win_audio.h"
+#elif !defined(__EMSCRIPTEN__)
 #include <pulse/simple.h>
 #include <pulse/error.h>
 #endif
@@ -48,7 +51,23 @@ static void *ring_worker(void *arg)
     }
     android_audio_output_flush();
     android_audio_output_close();
-#elif !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#elif defined(_WIN32)
+    WinPlayback *play =
+        win_audio_play_open(RINGTONE_SAMPLE_RATE, 1,
+                            audio_output_selected_index());
+    if (!play)
+        return NULL;
+    while (atomic_load_explicit(&g_ring_running, memory_order_acquire)) {
+        fill_ring_chunk(pcm, RING_CHUNK, &pos);
+        if (!win_audio_play_write(play, pcm, RING_CHUNK))
+            break;
+    }
+    if (atomic_load_explicit(&g_ring_running, memory_order_acquire))
+        win_audio_play_drain(play);
+    else
+        win_audio_play_flush(play);
+    win_audio_play_close(play);
+#elif !defined(__EMSCRIPTEN__)
     pa_sample_spec ss = {PA_SAMPLE_S16LE, RINGTONE_SAMPLE_RATE, 1};
     int err = 0;
     pa_simple *pa = pa_simple_new(NULL, "Ember", PA_STREAM_PLAYBACK, NULL,
@@ -68,7 +87,7 @@ static void *ring_worker(void *arg)
 
 void ringtone_start(void)
 {
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(__EMSCRIPTEN__)
     pthread_mutex_lock(&g_ring_lock);
     if (g_ring_started) {
         pthread_mutex_unlock(&g_ring_lock);
@@ -85,7 +104,7 @@ void ringtone_start(void)
 
 void ringtone_stop(void)
 {
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(__EMSCRIPTEN__)
     pthread_mutex_lock(&g_ring_lock);
     if (!g_ring_started) {
         pthread_mutex_unlock(&g_ring_lock);

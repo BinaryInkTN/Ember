@@ -6,6 +6,46 @@
 #include <X11/Xutil.h>
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#include <mmsystem.h>
+#endif
+
+#ifdef _WIN32
+static LARGE_INTEGER g_win_frame_freq;
+static LARGE_INTEGER g_win_next_frame;
+
+static void frame_pacing_init(void)
+{
+    /* Default Windows timer resolution is ~15.6ms, which turns a 16ms sleep
+     * into a ~31ms hitch and makes input feel frozen.  Raise it to 1ms and
+     * pace against a fixed 60 Hz deadline instead of sleeping after work. */
+    timeBeginPeriod(1);
+    QueryPerformanceFrequency(&g_win_frame_freq);
+    QueryPerformanceCounter(&g_win_next_frame);
+    g_win_next_frame.QuadPart += g_win_frame_freq.QuadPart / 60;
+}
+
+static void frame_pacing_wait(void)
+{
+    LARGE_INTEGER now;
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        LONGLONG remaining = g_win_next_frame.QuadPart - now.QuadPart;
+        if (remaining <= 0)
+            break;
+        double ms = (double)remaining * 1000.0 /
+                    (double)g_win_frame_freq.QuadPart;
+        DWORD sleep_ms = ms > 2.0 ? (DWORD)(ms - 1.0) : 1;
+        Sleep(sleep_ms);
+    }
+    QueryPerformanceCounter(&now);
+    if (g_win_next_frame.QuadPart < now.QuadPart)
+        g_win_next_frame = now;
+    g_win_next_frame.QuadPart += g_win_frame_freq.QuadPart / 60;
+}
+#endif
+
 int main(void)
 {
     memset(&g, 0, sizeof(g));
@@ -181,7 +221,7 @@ int main(void)
     if (g.chat_height < 120)
         g.chat_height = 120;
 
-#if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+#if (defined(__linux__) || defined(_WIN32)) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
     audio_devices_refresh_async();
 #endif
     bool built = build_ui();
@@ -199,6 +239,9 @@ int main(void)
                    ? "Connected"
                    : (g.test_mode ? "Test mode · backend unavailable"
                                   : "Finish setup to continue"));
+#ifdef _WIN32
+    frame_pacing_init();
+#endif
     while (aroma_ui_is_running()) {
         aroma_ui_process_events();
         if (!s_locked)
@@ -216,6 +259,8 @@ int main(void)
         aroma_ui_render(g.window);
 #ifdef __EMSCRIPTEN__
         emscripten_sleep(16);
+#elif defined(_WIN32)
+        frame_pacing_wait();
 #elif !defined(__ANDROID__)
         struct timespec delay = {0, 16000000L};
         nanosleep(&delay, NULL);
@@ -237,6 +282,9 @@ int main(void)
     aroma_ui_destroy_window(g.window);
     destroy_fonts();
     aroma_ui_shutdown();
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
     return 0;
 
 

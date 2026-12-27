@@ -444,53 +444,422 @@ bool media_io_take_remote_video_frame(MediaIo *io, uint64_t *in_out_seq,
 }
 #elif defined(_WIN32)
 
+#include "win_audio.h"
+
+#include <opus.h>
+#include <pthread.h>
+#include <time.h>
+
+#define WIN_AUDIO_RATE 48000
+#define WIN_AUDIO_FRAME 960
+#define WIN_PACKET_MAX 1024
+#define WIN_MAX_DECODERS 16
+#define WIN_DECODER_TIMEOUT_MS 700
+
+typedef struct WinDecoderSlot {
+    int user_id;
+    OpusDecoder *decoder;
+    int level;
+    uint64_t last_seen_ms;
+} WinDecoderSlot;
+
 struct MediaIo {
     AromaWebRtc *rtc;
+    pthread_mutex_t lock;
+    bool running;
+    bool muted;
+    bool deafened;
+    bool camera_enabled;
+    bool has_audio_device;
+    int local_audio_level;
+    pthread_t capture_thread;
+    pthread_t playback_thread;
+    bool audio_threads_up;
+    WinDecoderSlot decoders[WIN_MAX_DECODERS];
 };
+
+static uint64_t win_monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void win_sleep_ms(int ms)
+{
+    if (ms <= 0)
+        return;
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+static int win_pcm_level(const int16_t *pcm, size_t samples)
+{
+    if (!pcm || samples == 0)
+        return 0;
+    double sum = 0.0;
+    for (size_t i = 0; i < samples; ++i) {
+        double s = (double)pcm[i] / 32768.0;
+        sum += s * s;
+    }
+    double rms = sqrt(sum / (double)samples);
+    int level = (int)(rms * 350.0);
+    if (level > 100)
+        level = 100;
+    if (level < 0)
+        level = 0;
+    return level;
+}
+
+static OpusDecoder *win_decoder_locked(MediaIo *io, int uid,
+                                       WinDecoderSlot **out_slot)
+{
+    uint64_t now = win_monotonic_ms();
+    int free_idx = -1;
+    int oldest_idx = 0;
+    for (int i = 0; i < WIN_MAX_DECODERS; ++i) {
+        WinDecoderSlot *s = &io->decoders[i];
+        if (s->user_id == uid && s->decoder) {
+            s->last_seen_ms = now;
+            if (out_slot)
+                *out_slot = s;
+            return s->decoder;
+        }
+        if (s->user_id == 0 && free_idx < 0)
+            free_idx = i;
+        if (s->last_seen_ms < io->decoders[oldest_idx].last_seen_ms)
+            oldest_idx = i;
+    }
+    int idx = free_idx >= 0 ? free_idx : oldest_idx;
+    WinDecoderSlot *s = &io->decoders[idx];
+    if (s->decoder)
+        opus_decoder_destroy(s->decoder);
+    int err = 0;
+    OpusDecoder *dec = opus_decoder_create(WIN_AUDIO_RATE, 1, &err);
+    if (!dec || err != OPUS_OK) {
+        if (dec)
+            opus_decoder_destroy(dec);
+        memset(s, 0, sizeof(*s));
+        return NULL;
+    }
+    s->user_id = uid;
+    s->decoder = dec;
+    s->level = 0;
+    s->last_seen_ms = now;
+    if (out_slot)
+        *out_slot = s;
+    return dec;
+}
+
+static void *win_capture_main(void *arg)
+{
+    MediaIo *io = (MediaIo *)arg;
+    WinCapture *cap = win_audio_capture_open(
+        WIN_AUDIO_RATE, 1, audio_input_selected_index(), WIN_AUDIO_FRAME);
+    if (!cap)
+        fprintf(stderr, "mic: open failed\n");
+    pthread_mutex_lock(&io->lock);
+    io->has_audio_device = (cap != NULL);
+    pthread_mutex_unlock(&io->lock);
+
+    int err = 0;
+    OpusEncoder *enc =
+        opus_encoder_create(WIN_AUDIO_RATE, 1, OPUS_APPLICATION_VOIP, &err);
+    if (enc && err == OPUS_OK) {
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(24000));
+        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
+        opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    } else {
+        if (enc)
+            opus_encoder_destroy(enc);
+        enc = NULL;
+    }
+    if (!enc)
+        fprintf(stderr, "mic: no Opus encoder\n");
+
+    int16_t pcm[WIN_AUDIO_FRAME];
+    uint8_t packet[WIN_PACKET_MAX];
+    NoiseSuppressor *ns = ns_create(WIN_AUDIO_RATE);
+    Aec *aec = aec_create(WIN_AUDIO_RATE);
+
+    for (;;) {
+        pthread_mutex_lock(&io->lock);
+        bool run = io->running;
+        bool muted = io->muted;
+        pthread_mutex_unlock(&io->lock);
+        if (!run)
+            break;
+
+        if (!cap) {
+            memset(pcm, 0, sizeof(pcm));
+            win_sleep_ms(20);
+        } else {
+            size_t got = win_audio_capture_read(cap, pcm, WIN_AUDIO_FRAME, 100);
+            pthread_mutex_lock(&io->lock);
+            run = io->running;
+            bool now_muted = io->muted;
+            pthread_mutex_unlock(&io->lock);
+            if (!run)
+                break;
+            if (got < WIN_AUDIO_FRAME)
+                continue;
+            muted = now_muted;
+            aec_process(aec, pcm, WIN_AUDIO_FRAME);
+            ns_process(ns, pcm, WIN_AUDIO_FRAME);
+        }
+
+        int level = muted ? 0 : win_pcm_level(pcm, WIN_AUDIO_FRAME);
+        pthread_mutex_lock(&io->lock);
+        io->local_audio_level = level;
+        bool m = io->muted;
+        pthread_mutex_unlock(&io->lock);
+
+        if (!m && enc && cap) {
+            int32_t n = opus_encode(enc, pcm, WIN_AUDIO_FRAME, packet,
+                                    (int32_t)sizeof(packet));
+            if (n > 0)
+                (void)aroma_webrtc_push_audio_opus(io->rtc, packet, (size_t)n,
+                                                   20);
+        }
+    }
+
+    if (enc)
+        opus_encoder_destroy(enc);
+    if (cap)
+        win_audio_capture_close(cap);
+    aec_destroy(aec);
+    ns_destroy(ns);
+    pthread_mutex_lock(&io->lock);
+    io->local_audio_level = 0;
+    io->has_audio_device = false;
+    pthread_mutex_unlock(&io->lock);
+    return NULL;
+}
+
+static void *win_playback_main(void *arg)
+{
+    MediaIo *io = (MediaIo *)arg;
+    WinPlayback *play = win_audio_play_open(
+        WIN_AUDIO_RATE, 1, audio_output_selected_index());
+    if (!play)
+        fprintf(stderr, "speaker: open failed\n");
+
+    uint8_t packet[WIN_PACKET_MAX];
+    int16_t pcm[WIN_AUDIO_FRAME];
+    int16_t out_pcm[WIN_AUDIO_FRAME];
+    int32_t mix[WIN_AUDIO_FRAME];
+
+    for (;;) {
+        pthread_mutex_lock(&io->lock);
+        bool run = io->running;
+        bool deaf = io->deafened;
+        pthread_mutex_unlock(&io->lock);
+        if (!run)
+            break;
+
+        memset(mix, 0, sizeof(mix));
+        int packets = 0;
+        int max_frames = 0;
+        for (int burst = 0; burst < 8; ++burst) {
+            int uid = 0;
+            int n = aroma_webrtc_pop_audio_opus(io->rtc, &uid, packet,
+                                                (int)sizeof(packet));
+            if (n <= 0)
+                break;
+            pthread_mutex_lock(&io->lock);
+            WinDecoderSlot *slot = NULL;
+            OpusDecoder *dec = win_decoder_locked(io, uid, &slot);
+            if (dec) {
+                int samples = opus_decode(dec, packet, n, pcm, WIN_AUDIO_FRAME,
+                                          0);
+                if (samples > 0) {
+                    if (samples > WIN_AUDIO_FRAME)
+                        samples = WIN_AUDIO_FRAME;
+                    int lvl = win_pcm_level(pcm, (size_t)samples);
+                    if (slot) {
+                        slot->level = lvl;
+                        slot->last_seen_ms = win_monotonic_ms();
+                    }
+                    for (int s = 0; s < samples; ++s)
+                        mix[s] += pcm[s];
+                    if (samples > max_frames)
+                        max_frames = samples;
+                    ++packets;
+                }
+            }
+            pthread_mutex_unlock(&io->lock);
+        }
+
+        pthread_mutex_lock(&io->lock);
+        deaf = io->deafened;
+        pthread_mutex_unlock(&io->lock);
+
+        if (play && packets > 0 && max_frames > 0 && !deaf) {
+            for (int s = 0; s < max_frames; ++s) {
+                int32_t v = mix[s];
+                if (v > 32767)
+                    v = 32767;
+                else if (v < -32768)
+                    v = -32768;
+                out_pcm[s] = (int16_t)v;
+            }
+            aec_far_end(out_pcm, (size_t)max_frames);
+            if (!win_audio_play_write(play, out_pcm, (size_t)max_frames))
+                win_sleep_ms(12);
+        } else {
+            win_sleep_ms(12);
+        }
+    }
+
+    if (play)
+        win_audio_play_close(play);
+    pthread_mutex_lock(&io->lock);
+    for (int i = 0; i < WIN_MAX_DECODERS; ++i) {
+        if (io->decoders[i].decoder)
+            opus_decoder_destroy(io->decoders[i].decoder);
+        memset(&io->decoders[i], 0, sizeof(io->decoders[i]));
+    }
+    pthread_mutex_unlock(&io->lock);
+    return NULL;
+}
 
 MediaIo *media_io_create(AromaWebRtc *rtc)
 {
-    MediaIo *io = calloc(1, sizeof(*io));
-    if (io)
-        io->rtc = rtc;
+    MediaIo *io = (MediaIo *)calloc(1, sizeof(*io));
+    if (!io)
+        return NULL;
+    io->rtc = rtc;
+    pthread_mutex_init(&io->lock, NULL);
     return io;
 }
 
-void media_io_destroy(MediaIo *io) { free(io); }
-void media_io_start(MediaIo *io) { (void)io; }
-void media_io_stop(MediaIo *io) { (void)io; }
+void media_io_destroy(MediaIo *io)
+{
+    if (!io)
+        return;
+    media_io_stop(io);
+    pthread_mutex_destroy(&io->lock);
+    free(io);
+}
+
+void media_io_start(MediaIo *io)
+{
+    if (!io)
+        return;
+    pthread_mutex_lock(&io->lock);
+    if (io->running) {
+        pthread_mutex_unlock(&io->lock);
+        return;
+    }
+    io->running = true;
+    io->muted = false;
+    io->deafened = false;
+    io->camera_enabled = false;
+    pthread_mutex_unlock(&io->lock);
+
+    if (pthread_create(&io->capture_thread, NULL, win_capture_main, io) == 0) {
+        if (pthread_create(&io->playback_thread, NULL, win_playback_main,
+                           io) == 0) {
+            io->audio_threads_up = true;
+        } else {
+            pthread_mutex_lock(&io->lock);
+            io->running = false;
+            pthread_mutex_unlock(&io->lock);
+            pthread_join(io->capture_thread, NULL);
+            return;
+        }
+    }
+}
+
+void media_io_stop(MediaIo *io)
+{
+    if (!io)
+        return;
+    pthread_mutex_lock(&io->lock);
+    bool was_running = io->running;
+    io->running = false;
+    io->camera_enabled = false;
+    pthread_mutex_unlock(&io->lock);
+    if (!was_running)
+        return;
+    if (io->audio_threads_up) {
+        pthread_join(io->capture_thread, NULL);
+        pthread_join(io->playback_thread, NULL);
+        io->audio_threads_up = false;
+    }
+    pthread_mutex_lock(&io->lock);
+    io->local_audio_level = 0;
+    io->has_audio_device = false;
+    pthread_mutex_unlock(&io->lock);
+}
+
 void media_io_set_muted(MediaIo *io, bool muted)
 {
-    (void)io;
-    (void)muted;
+    if (!io)
+        return;
+    pthread_mutex_lock(&io->lock);
+    io->muted = muted;
+    if (muted)
+        io->local_audio_level = 0;
+    pthread_mutex_unlock(&io->lock);
 }
+
 void media_io_set_deafened(MediaIo *io, bool deafened)
 {
-    (void)io;
-    (void)deafened;
+    if (!io)
+        return;
+    pthread_mutex_lock(&io->lock);
+    io->deafened = deafened;
+    pthread_mutex_unlock(&io->lock);
 }
+
 bool media_io_set_camera_enabled(MediaIo *io, bool enabled)
 {
     (void)io;
     (void)enabled;
     return false;
 }
+
 int media_io_get_local_audio_level(MediaIo *io)
 {
-    (void)io;
-    return 0;
+    if (!io)
+        return 0;
+    pthread_mutex_lock(&io->lock);
+    int lvl = io->local_audio_level;
+    pthread_mutex_unlock(&io->lock);
+    return lvl;
 }
+
 int media_io_get_peer_audio_level(MediaIo *io, int user_id)
 {
-    (void)io;
-    (void)user_id;
-    return 0;
+    if (!io || user_id <= 0)
+        return 0;
+    uint64_t now = win_monotonic_ms();
+    int lvl = 0;
+    pthread_mutex_lock(&io->lock);
+    for (int i = 0; i < WIN_MAX_DECODERS; ++i) {
+        WinDecoderSlot *s = &io->decoders[i];
+        if (s->user_id == user_id && s->decoder &&
+            now >= s->last_seen_ms &&
+            now - s->last_seen_ms < WIN_DECODER_TIMEOUT_MS) {
+            lvl = s->level;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&io->lock);
+    return lvl;
 }
+
 bool media_io_has_audio_device(MediaIo *io)
 {
-    (void)io;
-    return false;
+    if (!io)
+        return false;
+    pthread_mutex_lock(&io->lock);
+    bool has = io->has_audio_device;
+    pthread_mutex_unlock(&io->lock);
+    return has;
 }
+
 bool media_io_take_local_video_frame(MediaIo *io, uint64_t *in_out_seq,
                                      uint8_t *out_rgba, int max_bytes,
                                      int *out_w, int *out_h)
@@ -503,6 +872,7 @@ bool media_io_take_local_video_frame(MediaIo *io, uint64_t *in_out_seq,
     (void)out_h;
     return false;
 }
+
 bool media_io_take_remote_video_frame(MediaIo *io, uint64_t *in_out_seq,
                                       int *out_user_id, uint8_t *out_rgba,
                                       int max_bytes, int *out_w, int *out_h)

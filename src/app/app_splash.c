@@ -1,4 +1,51 @@
 #include "app_state.h"
+#include <stdlib.h>
+
+typedef struct {
+    AromaNode *node;
+    bool was_hidden;
+} SplashHiddenChild;
+
+static SplashHiddenChild *s_splash_hidden;
+static size_t s_splash_hidden_count;
+
+void splash_hide_background(void)
+{
+    if (!s_splash_on || !s_splash || !g.root || s_splash_hidden)
+        return;
+    size_t count = (size_t)g.root->child_count;
+    if (count == 0)
+        return;
+    s_splash_hidden = calloc(count, sizeof(*s_splash_hidden));
+    if (!s_splash_hidden)
+        return;
+    s_splash_hidden_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+        AromaNode *child = g.root->child_nodes[i];
+        if (!child || child == s_splash)
+            continue;
+        s_splash_hidden[s_splash_hidden_count].node = child;
+        s_splash_hidden[s_splash_hidden_count].was_hidden = child->is_hidden;
+        s_splash_hidden_count++;
+        /* The splash card is fully opaque and covers the window during
+         * startup.  Hiding the page tree beneath it avoids redrawing and
+         * traversing hundreds of widgets for every splash animation frame. */
+        child->is_hidden = true;
+    }
+}
+
+static void splash_restore_background(void)
+{
+    if (!s_splash_hidden)
+        return;
+    for (size_t i = 0; i < s_splash_hidden_count; ++i) {
+        if (!s_splash_hidden[i].was_hidden && s_splash_hidden[i].node)
+            aroma_node_set_hidden(s_splash_hidden[i].node, false);
+    }
+    free(s_splash_hidden);
+    s_splash_hidden = NULL;
+    s_splash_hidden_count = 0;
+}
 
  void update_tor_status(bool force)
 {
@@ -47,7 +94,6 @@
     }
     if (s_splash_note)
         center_label_x(s_splash_note, g.screen_width / 2, g.small_font);
-    aroma_ui_request_redraw(NULL);
 #else
     (void)force;
 #endif
@@ -165,20 +211,29 @@ static void put_pixel(uint8_t *p, uint32_t c)
     p[3] = 255;
 }
 
-#define MASK 256
+#define MASK 128
 static uint8_t s_flame[MASK * MASK];
 
 
 static void flame_mask(void)
 {
-    for (int y = 0; y < MASK; ++y)
+    /* Sample the emblem at a modest resolution; flame_at() bilinearly
+     * interpolates it for the 96px splash artwork.  The old 256x256 grid with
+     * 16x supersampling cost over a million polygon tests during startup. */
+    static const float offs[4][2] = {
+        {0.25f, 0.25f}, {0.75f, 0.25f}, {0.25f, 0.75f}, {0.75f, 0.75f}
+    };
+    for (int y = 0; y < MASK; ++y) {
         for (int x = 0; x < MASK; ++x) {
             int hit = 0;
-            for (int i = 0; i < 16; ++i)
-                hit += fire_color((x + (i % 4 + 0.5f) / 4) * 24 / MASK,
-                                  (y + (i / 4 + 0.5f) / 4) * 24 / MASK) != 0xFFFFFF;
-            s_flame[y * MASK + x] = (uint8_t)(hit * 255 / 16);
+            for (int i = 0; i < 4; ++i) {
+                float sx = (x + offs[i][0]) * 24.0f / MASK;
+                float sy = (y + offs[i][1]) * 24.0f / MASK;
+                hit += fire_color(sx, sy) != 0xFFFFFF;
+            }
+            s_flame[y * MASK + x] = (uint8_t)(hit * 255 / 4);
         }
+    }
 }
 
 
@@ -229,12 +284,14 @@ static bool on_splash_skip(AromaNode *node, void *user_data)
     return true;
 }
 
- void splash_close(void)
+void splash_close(void)
 {
     if (!s_splash_on)
         return;
     s_splash_on = false;
-    aroma_node_set_hidden(s_splash, true);
+    splash_restore_background();
+    if (s_splash)
+        aroma_node_set_hidden(s_splash, true);
     aroma_ui_request_redraw(NULL);
 }
 
@@ -320,6 +377,4 @@ static bool on_splash_skip(AromaNode *node, void *user_data)
     splash_flame((now - start) / 1000.0f);
     aroma_progressbar_set_progress(s_splash_bar, shown / 100.0f);
     aroma_ui_set_focused_node(NULL);
-    aroma_node_invalidate(s_splash);
-    aroma_ui_request_redraw(NULL);
 }

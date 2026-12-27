@@ -35,6 +35,39 @@ cmake --build build -j$(nproc)
 
 Requires a Tor Expert Bundle extracted to `tor-bundle/` (or pass `-DTOR_BUNDLE_DIR=<path>`).
 
+### Windows
+
+Cross-compile from Linux with MinGW-w64, or build natively with MinGW-w64:
+
+```bash
+# Build with the AromaUI CLI (uses x86_64-w64-mingw32-gcc)
+aroma build windows --release
+
+# Run under Wine from Linux
+aroma run windows
+
+# Package the portable Windows bundle into dist/
+aroma bundle windows
+```
+
+The manual CMake flow uses `tor-bundle-win/` and produces
+`build_windows/22_community_chat.exe` with `tor/` and `data/` beside it:
+
+```bash
+cmake -S . -B build_windows \
+  -DCMAKE_TOOLCHAIN_FILE=<mingw-toolchain.cmake> \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build_windows -j$(nproc)
+```
+
+Requires a Windows Tor Expert Bundle extracted to `tor-bundle-win/` (or pass
+`-DTOR_BUNDLE_WIN_DIR=<path>`). The executable is statically linked against
+the MinGW runtime; Win32, WGL/OpenGL and DPAPI are used for windowing,
+rendering and vault storage.
+
+`aroma bundle windows` writes `dist/Ember-<version>-win64.zip` containing
+`Ember.exe`, `tor/`, `data/` and `docs/`.
+
 ### Android
 
 ```bash
@@ -54,6 +87,7 @@ Requires Android SDK 34 and NDK 25.2.9519653.
 ## Data locations
 
 - Linux: `${XDG_DATA_HOME:-~/.local/share}/AromaCommunity` (override with `AROMA_CHAT_DATA_DIR`)
+- Windows: `%LOCALAPPDATA%/aroma_community_chat` (override with `AROMA_CHAT_DATA_DIR`)
 - Android: app internal files directory
 - Web: browser `localStorage`
 
