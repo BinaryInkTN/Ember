@@ -1,4 +1,30 @@
 #include "app_state.h"
+#include <strings.h>
+
+#ifndef AROMA_ICON_CIRCLE
+#define AROMA_ICON_CIRCLE "\xee\x81\xa1"
+#endif
+#ifndef AROMA_ICON_CIRCLE_OUTLINE
+#define AROMA_ICON_CIRCLE_OUTLINE "\xee\xa0\xb6"
+#endif
+#ifndef AROMA_ICON_DO_NOT_DISTURB
+#define AROMA_ICON_DO_NOT_DISTURB "\xee\x99\x84"
+#endif
+#ifndef AROMA_ICON_SCHEDULE
+#define AROMA_ICON_SCHEDULE "\xee\xa2\xb5"
+#endif
+#ifndef AROMA_ICON_CHECK_CIRCLE
+#define AROMA_ICON_CHECK_CIRCLE "\xee\xa1\xac"
+#endif
+#ifndef AROMA_ICON_DELETE
+#define AROMA_ICON_DELETE "\xee\xa1\xb2"
+#endif
+#ifndef AROMA_ICON_VERIFIED_USER
+#define AROMA_ICON_VERIFIED_USER "\xee\xa3\xa8"
+#endif
+#ifndef AROMA_ICON_VPN_KEY
+#define AROMA_ICON_VPN_KEY "\xee\x83\x9a"
+#endif
 
  void hide_invite_qr(void)
 {
@@ -885,6 +911,33 @@ static void show_friend_qr_payload(const char *payload)
     return on_friend_request_add(NULL, NULL);
 }
 
+static const char *presence_icon(const char *presence, uint32_t *color)
+{
+    *color = COLOR_MUTED;
+    if (!strcasecmp(presence, "online") || !strcasecmp(presence, "available")) {
+        *color = COLOR_GREEN;
+        return AROMA_ICON_CIRCLE;
+    }
+    if (!strcasecmp(presence, "busy")) {
+        *color = COLOR_WARN;
+        return AROMA_ICON_DO_NOT_DISTURB;
+    }
+    if (!strcasecmp(presence, "away"))
+        return AROMA_ICON_SCHEDULE;
+    if (!strcasecmp(presence, "offline"))
+        return AROMA_ICON_CIRCLE_OUTLINE;
+    return NULL;
+}
+
+static int add_status_icon(const char *icon, int x, int y, uint32_t color)
+{
+    int offset = (font_line_height_dp(g.small_font) -
+                  font_line_height_dp(g.icon_font)) / 2;
+    add_label(g.friends_list, icon, x, y + offset,
+              LABEL_STYLE_LABEL_SMALL, g.icon_font, color);
+    return x + font_width_dp(g.icon_font, icon, 1.0f) + 4;
+}
+
  void rebuild_friends_list(void)
 {
     if (!g.friends_list)
@@ -963,7 +1016,10 @@ static void show_friend_qr_payload(const char *payload)
                   8, y, LABEL_STYLE_LABEL_SMALL, g.body_font, COLOR_MUTED);
     for (int i = 0; i < g.friend_count; ++i) {
         FriendEntry *entry = &g.friends[i];
-        add_card(g.friends_list, 0, y, width, 72, COLOR_SURFACE, 16.0f);
+        bool stacked = width < 480;
+        int card_height = stacked ? 120 : 72;
+        int button_y = stacked ? y + 64 : y + 12;
+        add_card(g.friends_list, 0, y, width, card_height, COLOR_SURFACE, 16.0f);
         char name[64];
         snprintf(name, sizeof(name), "%.24s", entry->name);
         int text_x = 16;
@@ -981,38 +1037,47 @@ static void show_friend_qr_payload(const char *payload)
         bool has_fp = p2p_get_peer_id_by_user_id(entry->user_id, peer_id,
                                                 sizeof(peer_id)) &&
                       p2p_get_peer_fingerprint(peer_id, fp, sizeof(fp), &verified);
-        const char *badge = has_fp ? (verified ? " · Verified" : " · Unverified") : "";
+        int status_x = text_x;
+        uint32_t presence_color;
+        const char *icon = presence_icon(entry->presence, &presence_color);
+        if (icon)
+            status_x = add_status_icon(icon, status_x, y + 36, presence_color);
+        if (has_fp && verified)
+            status_x = add_status_icon(AROMA_ICON_CHECK_CIRCLE, status_x,
+                                       y + 36, COLOR_PRIMARY);
+        subtitle[0] = '\0';
         if (entry->username[0])
-            snprintf(subtitle, sizeof(subtitle), "@%.20s · %.12s%s",
-                     entry->username, entry->presence, badge);
-        else
-            snprintf(subtitle, sizeof(subtitle), "%.24s%s",
-                     entry->presence, badge);
-        add_label(g.friends_list, subtitle, text_x, y + 36,
-                  LABEL_STYLE_LABEL_SMALL, g.small_font,
-                  (has_fp && verified) ? COLOR_PRIMARY : COLOR_MUTED);
+            snprintf(subtitle, sizeof(subtitle), "@%.20s%s%.12s",
+                     entry->username, icon ? "" : " · ",
+                     icon ? "" : entry->presence);
+        else if (!icon)
+            snprintf(subtitle, sizeof(subtitle), "%.24s", entry->presence);
+        if (subtitle[0])
+            add_label(g.friends_list, subtitle, status_x, y + 36,
+                      LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
         int message_x = width - 56;
-        int remove_w = width < 340 ? 58 : 72;
-        int verify_w = width < 340 ? 50 : 64;
-        int remove_x = message_x - (remove_w + 8);
-        int verify_x = remove_x - (verify_w + 8);
+        int remove_x = message_x - 56;
+        int verify_x = remove_x - 56;
         g.friend_message_contexts[i].request_id = 0;
         g.friend_message_contexts[i].user_id = entry->user_id;
         g.friend_remove_contexts[i].request_id = 0;
         g.friend_remove_contexts[i].user_id = entry->user_id;
         add_icon_button(g.friends_list, AROMA_ICON_CHAT, "Message friend",
-                        message_x, y + 12, 48, on_friend_message,
+                        message_x, button_y, 48, on_friend_message,
                         &g.friend_message_contexts[i], BUTTON_TYPE_TONAL);
-        add_button(g.friends_list, "Remove", remove_x, y + 12, remove_w, 48,
-                   on_friend_remove, &g.friend_remove_contexts[i],
-                   BUTTON_TYPE_TEXT);
-        if (verify_x >= text_x + 48) {
-            add_button(g.friends_list, verified ? "Key" : "Verify",
-                       verify_x, y + 12, verify_w, 48,
-                       on_friend_verify_clicked, &g.friend_remove_contexts[i],
-                       BUTTON_TYPE_OUTLINED);
+        add_icon_button(g.friends_list, AROMA_ICON_DELETE, "Remove friend",
+                        remove_x, button_y, 48, on_friend_remove,
+                        &g.friend_remove_contexts[i], BUTTON_TYPE_TEXT);
+        if (stacked || verify_x >= text_x + 48) {
+            add_icon_button(g.friends_list,
+                            verified ? AROMA_ICON_VPN_KEY
+                                     : AROMA_ICON_VERIFIED_USER,
+                            verified ? "View key" : "Verify friend",
+                            verify_x, button_y, 48, on_friend_verify_clicked,
+                            &g.friend_remove_contexts[i],
+                            BUTTON_TYPE_OUTLINED);
         }
-        y += 80;
+        y += card_height + 8;
     }
     if (g.outgoing_count > 0) {
         if (g.friend_count == 0)
