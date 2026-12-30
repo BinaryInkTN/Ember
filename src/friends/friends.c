@@ -300,13 +300,416 @@ static bool create_invite_link_for_active_channel(void)
 
  bool refresh_friends(void)
 {
-    if (g.backend.ready && !backend_load_friends()) {
+    if (g.backend.ready &&
+        (!backend_load_friends() || !backend_load_blocked())) {
         show_backend_error("Friends refresh failed");
         return false;
     }
     rebuild_friends_list();
     rebuild_channels();
+    rebuild_blocked_users_list();
     return true;
+}
+
+AromaNode *s_blocked_sheet = NULL;
+AromaNode *s_report_sheet = NULL;
+static AromaNode *s_blocked_list;
+static AromaNode *s_report_input = NULL;
+static char s_report_context[512] = "General help or safety report";
+
+static bool on_blocked_unblock_clicked(AromaNode *node, void *user_data)
+{
+    (void)node;
+    int user_id = (int)(intptr_t)user_data;
+    if (friend_unblock_user(user_id)) {
+        set_status("User unblocked.");
+        rebuild_blocked_users_list();
+    }
+    return true;
+}
+
+void rebuild_blocked_users_list(void)
+{
+    if (!s_blocked_list)
+        return;
+    aroma_node_remove_all_children(s_blocked_list);
+    int width = sheet_content_width();
+    int list_width = width < 200 ? 200 : width;
+    if (g.blocked_count == 0) {
+        add_label(s_blocked_list,
+                  "No blocked users. You can block someone from any message.",
+                  4, 8, LABEL_STYLE_LABEL_SMALL, g.body_font, COLOR_MUTED);
+        aroma_container_set_content_size(s_blocked_list, dp(list_width), dp(72));
+        aroma_container_set_scroll(s_blocked_list, 0, 0);
+        return;
+    }
+    AromaNode *chunk = NULL;
+    int y = 0;
+    for (int i = 0; i < g.blocked_count; ++i) {
+        AromaNode *box = list_box(s_blocked_list, &chunk, list_width, 12);
+        BlockedEntry *entry = &g.blocked[i];
+        add_card(box, 0, y, list_width, 68, COLOR_SURFACE, 12.0f);
+        add_avatar(box, entry->name, 10, y + 14, 40,
+                   entry->user_id);
+        char name[64];
+        snprintf(name, sizeof(name), "%.26s", entry->name);
+        add_label(box, name, 60, y + 12,
+                  LABEL_STYLE_LABEL_MEDIUM, g.body_font, COLOR_TEXT);
+        char subtitle[96];
+        if (entry->username[0])
+            snprintf(subtitle, sizeof(subtitle), "@%.30s", entry->username);
+        else
+            snprintf(subtitle, sizeof(subtitle), "User ID %d",
+                     entry->user_id);
+        add_label(box, subtitle, 60, y + 37,
+                  LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
+        int button_w = 88;
+        if (60 + button_w + 8 > list_width)
+            button_w = 72;
+        add_button(box, "Unblock", list_width - button_w - 8,
+                   y + 12, button_w, 44,
+                   on_blocked_unblock_clicked,
+                   (void *)(intptr_t)entry->user_id, BUTTON_TYPE_TONAL);
+        y += 76;
+    }
+    aroma_container_set_content_size(s_blocked_list, dp(list_width), dp(y + 4));
+    aroma_container_set_scroll(s_blocked_list, 0, 0);
+}
+
+void open_blocked_users_sheet(void)
+{
+    if (!g.backend.ready) {
+        set_status("Finish setting up before managing blocked users.");
+        return;
+    }
+    if (!backend_load_blocked()) {
+        show_backend_error("Could not load blocked users");
+        return;
+    }
+    if (!s_blocked_sheet) {
+        s_blocked_sheet = make_sheet(
+            "Blocked users",
+            "Blocked people cannot message, call, or send you friend requests.",
+            360, "Close");
+        if (!s_blocked_sheet)
+            return;
+        AromaNode *area =
+            aroma_bottom_sheet_get_content_area(s_blocked_sheet);
+        if (!area)
+            return;
+        int w = sheet_content_width();
+        s_blocked_list = aroma_container_create(area, 0, 0, w, 360);
+        if (!s_blocked_list)
+            return;
+        make_scrollable(s_blocked_list);
+    }
+    rebuild_blocked_users_list();
+    open_sheet(s_blocked_sheet);
+}
+
+bool friend_block_user(int user_id, const char *name, const char *username,
+                       const char *peer_id)
+{
+    if (!g.backend.ready) {
+        set_status("Finish setting up before blocking users.");
+        return false;
+    }
+    if (user_id < 1 || user_id == g.current_user_id) {
+        set_status("You cannot block this user.");
+        return false;
+    }
+    bool active_was_blocked_dm = false;
+    if (g.active_channel >= 0 && g.active_channel < g.channel_count) {
+        ChatChannel *channel = &g.channels[g.active_channel];
+        active_was_blocked_dm = channel->direct &&
+                                channel->peer_user_id == user_id;
+    }
+    int active_id = g.active_channel >= 0 && g.active_channel < g.channel_count
+                        ? g.channels[g.active_channel].id
+                        : 0;
+    cJSON *body = cJSON_CreateObject();
+    if (!body) {
+        set_status("Could not prepare the block request.");
+        return false;
+    }
+    cJSON_AddNumberToObject(body, "userId", user_id);
+    if (name && name[0])
+        cJSON_AddStringToObject(body, "displayName", name);
+    if (username && username[0])
+        cJSON_AddStringToObject(body, "username", username);
+    if (peer_id && peer_id[0])
+        cJSON_AddStringToObject(body, "peerId", peer_id);
+    cJSON *result = p2p_request(&g.backend, "POST", "/api/blocks", body);
+    cJSON_Delete(body);
+    if (!result) {
+        show_backend_error("Could not block user");
+        return false;
+    }
+    cJSON_Delete(result);
+    if (g.in_voice && g.voice_channel_id > 0 && active_was_blocked_dm)
+        (void)backend_leave_voice();
+    ringtone_stop();
+    (void)refresh_friends();
+    if (active_was_blocked_dm) {
+        g.active_channel = -1;
+        g.direct_mode = false;
+        g.reply_target_id = 0;
+        g.pending_attachment_count = 0;
+        if (g.mobile_layout)
+            show_page(CHAT_PAGE_CHATS);
+        else
+            show_page(CHAT_PAGE_ROOMS);
+    } else if (active_id > 0) {
+        int idx = find_channel_by_id(active_id);
+        if (idx >= 0) {
+            g.active_channel = idx;
+            (void)backend_load_messages(idx, NULL);
+        }
+    }
+    rebuild_channels();
+    rebuild_messages();
+    rebuild_members_panel();
+    update_header();
+    update_composer_placeholder();
+    set_status("User blocked. Their messages and calls are now hidden.");
+    aroma_ui_request_redraw(NULL);
+    return true;
+}
+
+bool friend_unblock_user(int user_id)
+{
+    if (!g.backend.ready || user_id < 1)
+        return false;
+    char path[96];
+    snprintf(path, sizeof(path), "/api/blocks/%d", user_id);
+    cJSON *result = p2p_request(&g.backend, "DELETE", path, NULL);
+    if (!result) {
+        show_backend_error("Could not unblock user");
+        return false;
+    }
+    cJSON_Delete(result);
+    (void)refresh_friends();
+    int active_id = g.active_channel >= 0 && g.active_channel < g.channel_count
+                        ? g.channels[g.active_channel].id
+                        : 0;
+    if (active_id > 0) {
+        int idx = find_channel_by_id(active_id);
+        if (idx >= 0) {
+            g.active_channel = idx;
+            (void)backend_load_messages(idx, NULL);
+        }
+    }
+    rebuild_channels();
+    rebuild_messages();
+    update_header();
+    update_composer_placeholder();
+    aroma_ui_request_redraw(NULL);
+    return true;
+}
+
+static bool try_open_external(const char *url)
+{
+    if (!url || !url[0])
+        return false;
+#ifdef __ANDROID__
+    return aroma_android_open_url(url);
+#else
+    aroma_ui_open_url(url);
+    return true;
+#endif
+}
+
+bool on_open_support(AromaNode *node, void *user_data)
+{
+    (void)node;
+    (void)user_data;
+    open_report_sheet(NULL, 0, 0, 0);
+    return true;
+}
+
+static size_t url_encode_component(const char *input, char *output,
+                                   size_t output_size)
+{
+    if (!output || output_size == 0)
+        return 0;
+    size_t used = 0;
+    output[0] = '\0';
+    if (!input)
+        return 0;
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)input;
+         *p && used + 4 < output_size; ++p) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+            c == '~') {
+            output[used++] = (char)c;
+        } else {
+            output[used++] = '%';
+            output[used++] = hex[c >> 4];
+            output[used++] = hex[c & 0x0f];
+        }
+    }
+    output[used] = '\0';
+    return used;
+}
+
+static void build_report_text(char *out, size_t out_size)
+{
+    const char *details =
+        s_report_input ? aroma_textbox_get_text(s_report_input) : "";
+    if (!details)
+        details = "";
+    while (*details == ' ' || *details == '\t')
+        details++;
+    snprintf(out, out_size,
+             "Ember safety/help report\n\n%s\n\nDetails: %s\n\n"
+             "App: Ember 0.0.1 (1)\n",
+             s_report_context, details[0] ? details : "(not provided)");
+}
+
+static bool on_report_send_email(AromaNode *node, void *user_data)
+{
+    (void)node;
+    (void)user_data;
+    char report[1024];
+    char encoded[3072];
+    char url[4096];
+    build_report_text(report, sizeof(report));
+    url_encode_component(report, encoded, sizeof(encoded));
+    snprintf(url, sizeof(url),
+             "mailto:overflowtn@gmail.com?subject=Ember%%20safety%%20report"
+             "&body=%s",
+             encoded);
+    if (try_open_external(url)) {
+        aroma_bottom_sheet_hide(s_report_sheet);
+        set_status("Choose an email app to send the report.");
+    } else {
+        copy_to_clipboard(report);
+        set_status("No email app found. Report copied to clipboard.");
+    }
+    return true;
+}
+
+static bool on_report_open_github(AromaNode *node, void *user_data)
+{
+    (void)node;
+    (void)user_data;
+    char report[1024];
+    char encoded[3072];
+    char url[4096];
+    build_report_text(report, sizeof(report));
+    url_encode_component(report, encoded, sizeof(encoded));
+    snprintf(url, sizeof(url),
+             "https://github.com/BinaryInkTN/Ember/issues/new"
+             "?labels=report&title=Ember%%20safety%%20report&body=%s",
+             encoded);
+    if (try_open_external(url)) {
+        aroma_bottom_sheet_hide(s_report_sheet);
+        set_status("Opening GitHub report form in your browser.");
+    } else {
+        set_status("Could not open browser. Use email or copy instead.");
+    }
+    return true;
+}
+
+static bool on_report_copy(AromaNode *node, void *user_data)
+{
+    (void)node;
+    (void)user_data;
+    char report[1024];
+    build_report_text(report, sizeof(report));
+    if (copy_to_clipboard(report)) {
+        aroma_bottom_sheet_hide(s_report_sheet);
+        set_status("Report details copied to clipboard.");
+    } else {
+        set_status("Could not copy report details.");
+    }
+    return true;
+}
+
+static bool on_report_child_safety(AromaNode *node, void *user_data)
+{
+    (void)node;
+    (void)user_data;
+    if (s_report_sheet)
+        aroma_bottom_sheet_hide(s_report_sheet);
+    open_child_safety_sheet();
+    set_status("Child Safety Standards opened in Ember.");
+    return true;
+}
+
+void open_report_sheet(const char *reported_name, int reported_user_id,
+                       int channel_id, int message_id)
+{
+    if (!s_report_sheet) {
+        s_report_sheet = make_sheet(
+            "Help & safety",
+            "Describe a safety concern, bug, or question and choose how to send it to the maintainers.",
+            380, "Close");
+        if (!s_report_sheet)
+            return;
+        AromaNode *area =
+            aroma_bottom_sheet_get_content_area(s_report_sheet);
+        if (!area)
+            return;
+        int w = sheet_content_width();
+        AromaNode *scroll = aroma_container_create(area, 0, 0, w, 360);
+        if (!scroll)
+            return;
+        make_scrollable(scroll);
+        aroma_container_set_scroll_direction(scroll, AROMA_SCROLL_VERTICAL);
+        aroma_container_set_clip_children(scroll, true);
+        aroma_container_set_content_size(scroll, dp(w), dp(396));
+        s_report_input = aroma_textbox_create_ex(
+            scroll, 0, 0, w, 52, "Describe the concern (optional)",
+            AROMA_TEXTBOX_OUTLINED);
+        if (!s_report_input)
+            return;
+        aroma_textbox_set_font(s_report_input, g.body_font);
+        aroma_textbox_set_max_length(s_report_input, 400);
+        (void)aroma_textbox_setup_events_ex(s_report_input,
+                                            aroma_ui_request_redraw, NULL);
+        add_button(scroll, "Send report by email", 0, 68, w, 48,
+                   on_report_send_email, NULL, BUTTON_TYPE_FILLED);
+        add_button(scroll, "Open GitHub report form", 0, 124, w, 48,
+                   on_report_open_github, NULL, BUTTON_TYPE_TONAL);
+        add_button(scroll, "Copy report details", 0, 180, w, 48,
+                   on_report_copy, NULL, BUTTON_TYPE_OUTLINED);
+        add_button(scroll, "Child Safety Standards", 0, 236, w, 48,
+                   on_report_child_safety, NULL, BUTTON_TYPE_TEXT);
+        add_label(scroll, "Private email: overflowtn@gmail.com", 0, 296,
+                  LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
+        add_label(scroll, "Child safety: overflowtn@gmail.com", 0, 320,
+                  LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
+        add_label(scroll, "GitHub reports are public.", 0, 344,
+                  LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
+        add_label(scroll, "Never include passwords or private keys.", 0, 368,
+                  LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
+    }
+    bool has_target =
+        reported_name && reported_name[0] && reported_user_id > 0;
+    if (has_target) {
+        snprintf(s_report_context, sizeof(s_report_context),
+                 "Reported user: %.40s (ID %d)\nChannel ID: %d\n"
+                 "Message ID: %d\nReason: objectionable content",
+                 reported_name, reported_user_id, channel_id, message_id);
+        char message[256];
+        snprintf(message, sizeof(message),
+                 "Report a message from %.32s. Describe the issue and choose how to send it to the maintainers.",
+                 reported_name);
+        aroma_bottom_sheet_set_title(s_report_sheet, "Report content");
+        aroma_bottom_sheet_set_message(s_report_sheet, message);
+    } else {
+        snprintf(s_report_context, sizeof(s_report_context),
+                 "General help or safety report");
+        aroma_bottom_sheet_set_title(s_report_sheet, "Help & safety");
+        aroma_bottom_sheet_set_message(
+            s_report_sheet,
+            "Describe a safety concern, bug, or question and choose how to send it to the maintainers.");
+    }
+    aroma_textbox_set_text(s_report_input, "");
+    open_sheet(s_report_sheet);
 }
 
 static bool on_friend_accept(AromaNode *node, void *user_data)
@@ -946,6 +1349,7 @@ static int add_status_icon(const char *icon, int x, int y, uint32_t color)
     int width = g.dialog_form_width;
     if (width < 180)
         width = 180;
+    AromaNode *chunk = NULL;
     int y = 6;
     if (!g.backend.ready) {
         add_label(g.friends_list,
@@ -964,12 +1368,13 @@ static int add_status_icon(const char *icon, int x, int y, uint32_t color)
                   LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
         y += 26;
         for (int i = 0; i < g.incoming_count; ++i) {
+            AromaNode *box = list_box(g.friends_list, &chunk, width, 12);
             FriendEntry *entry = &g.incoming[i];
-            add_card(g.friends_list, 0, y, width, incoming_height,
+            add_card(box, 0, y, width, incoming_height,
                      COLOR_SURFACE, 10.0f);
             char name[64];
             snprintf(name, sizeof(name), "%.24s", entry->name);
-            add_label(g.friends_list, name, 10, y + 8,
+            add_label(box, name, 10, y + 8,
                       LABEL_STYLE_LABEL_SMALL, g.body_font, COLOR_TEXT);
             char subtitle[90];
             if (entry->username[0])
@@ -977,7 +1382,7 @@ static int add_status_icon(const char *icon, int x, int y, uint32_t color)
                          entry->username, entry->presence);
             else
                 snprintf(subtitle, sizeof(subtitle), "%.40s", entry->presence);
-            add_label(g.friends_list, subtitle, 10, y + 29,
+            add_label(box, subtitle, 10, y + 29,
                       LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
             int accept_x;
             int decline_x;
@@ -995,10 +1400,10 @@ static int add_status_icon(const char *icon, int x, int y, uint32_t color)
             g.friend_accept_contexts[i].user_id = entry->user_id;
             g.friend_decline_contexts[i].request_id = entry->request_id;
             g.friend_decline_contexts[i].user_id = entry->user_id;
-            add_icon_button(g.friends_list, AROMA_ICON_CHECK, "Accept request",
+            add_icon_button(box, AROMA_ICON_CHECK, "Accept request",
                             accept_x, button_y, 48, on_friend_accept,
                             &g.friend_accept_contexts[i], BUTTON_TYPE_TONAL);
-            add_icon_button(g.friends_list, AROMA_ICON_CLOSE, "Decline request",
+            add_icon_button(box, AROMA_ICON_CLOSE, "Decline request",
                             decline_x, button_y, 48, on_friend_decline,
                             &g.friend_decline_contexts[i],
                             BUTTON_TYPE_OUTLINED);
@@ -1015,20 +1420,21 @@ static int add_status_icon(const char *icon, int x, int y, uint32_t color)
                   "No friends yet. Paste a friend code above.",
                   8, y, LABEL_STYLE_LABEL_SMALL, g.body_font, COLOR_MUTED);
     for (int i = 0; i < g.friend_count; ++i) {
+        AromaNode *box = list_box(g.friends_list, &chunk, width, 12);
         FriendEntry *entry = &g.friends[i];
         bool stacked = width < 480;
         int card_height = stacked ? 120 : 72;
         int button_y = stacked ? y + 64 : y + 12;
-        add_card(g.friends_list, 0, y, width, card_height, COLOR_SURFACE, 16.0f);
+        add_card(box, 0, y, width, card_height, COLOR_SURFACE, 16.0f);
         char name[64];
         snprintf(name, sizeof(name), "%.24s", entry->name);
         int text_x = 16;
         if (width >= 320) {
-            add_avatar(g.friends_list, entry->name, 12, y + 16, 40,
+            add_avatar(box, entry->name, 12, y + 16, 40,
                        entry->user_id);
             text_x = 64;
         }
-        add_label(g.friends_list, name, text_x, y + 14,
+        add_label(box, name, text_x, y + 14,
                   LABEL_STYLE_LABEL_SMALL, g.body_font, COLOR_TEXT);
         char subtitle[110];
         char peer_id[64] = "";
@@ -1053,7 +1459,7 @@ static int add_status_icon(const char *icon, int x, int y, uint32_t color)
         else if (!icon)
             snprintf(subtitle, sizeof(subtitle), "%.24s", entry->presence);
         if (subtitle[0])
-            add_label(g.friends_list, subtitle, status_x, y + 36,
+            add_label(box, subtitle, status_x, y + 36,
                       LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
         int message_x = width - 56;
         int remove_x = message_x - 56;
@@ -1062,14 +1468,14 @@ static int add_status_icon(const char *icon, int x, int y, uint32_t color)
         g.friend_message_contexts[i].user_id = entry->user_id;
         g.friend_remove_contexts[i].request_id = 0;
         g.friend_remove_contexts[i].user_id = entry->user_id;
-        add_icon_button(g.friends_list, AROMA_ICON_CHAT, "Message friend",
+        add_icon_button(box, AROMA_ICON_CHAT, "Message friend",
                         message_x, button_y, 48, on_friend_message,
                         &g.friend_message_contexts[i], BUTTON_TYPE_TONAL);
-        add_icon_button(g.friends_list, AROMA_ICON_DELETE, "Remove friend",
+        add_icon_button(box, AROMA_ICON_DELETE, "Remove friend",
                         remove_x, button_y, 48, on_friend_remove,
                         &g.friend_remove_contexts[i], BUTTON_TYPE_TEXT);
         if (stacked || verify_x >= text_x + 48) {
-            add_icon_button(g.friends_list,
+            add_icon_button(box,
                             verified ? AROMA_ICON_VPN_KEY
                                      : AROMA_ICON_VERIFIED_USER,
                             verified ? "View key" : "Verify friend",
@@ -1088,20 +1494,21 @@ static int add_status_icon(const char *icon, int x, int y, uint32_t color)
                   LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
         y += 26;
         for (int i = 0; i < g.outgoing_count; ++i) {
+            AromaNode *box = list_box(g.friends_list, &chunk, width, 12);
             FriendEntry *entry = &g.outgoing[i];
-            add_card(g.friends_list, 0, y, width, 62, COLOR_SURFACE, 10.0f);
+            add_card(box, 0, y, width, 62, COLOR_SURFACE, 10.0f);
             char name[64];
             snprintf(name, sizeof(name), "%.26s", entry->name);
-            add_label(g.friends_list, name, 10, y + 8,
+            add_label(box, name, 10, y + 8,
                       LABEL_STYLE_LABEL_SMALL, g.body_font, COLOR_TEXT);
             char subtitle[80];
             snprintf(subtitle, sizeof(subtitle), "@%.26s · pending",
                      entry->username[0] ? entry->username : "user");
-            add_label(g.friends_list, subtitle, 10, y + 30,
+            add_label(box, subtitle, 10, y + 30,
                       LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
             g.friend_cancel_contexts[i].request_id = entry->request_id;
             g.friend_cancel_contexts[i].user_id = entry->user_id;
-            add_icon_button(g.friends_list, AROMA_ICON_CLOSE, "Cancel request",
+            add_icon_button(box, AROMA_ICON_CLOSE, "Cancel request",
                             width - 52, y + 10, 44, on_friend_cancel,
                             &g.friend_cancel_contexts[i],
                             BUTTON_TYPE_OUTLINED);

@@ -1,5 +1,6 @@
 #include "app_state.h"
 
+int g_android_top_inset = 0;
 int g_android_bottom_inset = 0;
 
 App g;
@@ -92,6 +93,13 @@ bool s_collapsed[CHANNEL_LIMIT];
         aroma_label_set_text(g.status, text);
         aroma_ui_request_redraw(NULL);
     }
+}
+
+AromaNode *list_box(AromaNode *list, AromaNode **chunk, int width, int need)
+{
+    if (!*chunk || (*chunk)->child_count + need > AROMA_MAX_CHILD_NODES)
+        *chunk = aroma_container_create(list, 0, 0, width, 1000000);
+    return *chunk ? *chunk : list;
 }
 
  void capture_root_node(AromaNode *parent, AromaNode *node)
@@ -307,7 +315,8 @@ bool s_collapsed[CHANNEL_LIMIT];
         g.create_room_sheet, g.new_channel_sheet, g.edit_sheet, g.attach_sheet, g.friends_sheet,
         g.room_details_sheet, s_info_sheet,
         s_message_sheet, g.forward_dialog, s_presence_sheet, s_friend_qr_sheet,
-        s_call_sheet, s_request_sheet};
+        s_call_sheet, s_request_sheet, s_blocked_sheet, s_report_sheet,
+        s_legal_sheet};
     for (size_t i = 0; i < sizeof(sheets) / sizeof(sheets[0]); ++i) {
         if (sheets[i] && aroma_bottom_sheet_is_open(sheets[i])) {
             aroma_bottom_sheet_hide(sheets[i]);
@@ -697,6 +706,9 @@ char s_friend_code[1024];
     int compact_height = g.screen_height < 460;
     add_card(g.root, 0, 0, g.screen_width, g.screen_height, COLOR_CANVAS, 0);
 #ifdef __ANDROID__
+    if (g_android_top_inset > 0)
+        add_card(g.root, 0, -g_android_top_inset, g.screen_width,
+                 g_android_top_inset, COLOR_CANVAS, 0);
     if (g_android_bottom_inset > 0)
         add_card(g.root, 0, g.screen_height, g.screen_width,
                  g_android_bottom_inset, COLOR_CANVAS, 0);
@@ -1774,7 +1786,7 @@ char s_friend_code[1024];
     int card_y = (g.screen_height - card_height) / 2;
     if (card_y < top_margin)
         card_y = top_margin;
-    int content_bottom = card_y + card_height + 48;
+    int content_bottom = card_y + card_height + 88;
     int content_height = g.screen_height + 80;
     if (content_height < content_bottom)
         content_height = content_bottom;
@@ -1916,8 +1928,18 @@ char s_friend_code[1024];
                                 NULL);
     aroma_textbox_set_on_submit(g.account_about, on_auth_field_submit, NULL);
 
+    g.terms_checkbox = aroma_checkbox_create(
+        g.auth_page, "I am 18+ and accept the Terms", auth_x,
+        form_y + 224, auth_width, 32);
+    if (!g.terms_checkbox) {
+        fprintf(stderr, "Failed to create the terms checkbox\n");
+        return false;
+    }
+    aroma_checkbox_set_font(g.terms_checkbox, g.small_font);
+    aroma_checkbox_setup_events(g.terms_checkbox, aroma_ui_request_redraw,
+                                NULL);
     g.account_submit_button = add_button(
-        g.auth_page, "Finish setup", auth_x, form_y + 244, auth_width, 56,
+        g.auth_page, "Create account", auth_x, form_y + 264, auth_width, 56,
         on_account_submit, NULL, BUTTON_TYPE_FILLED);
     if (!g.account_submit_button) {
         fprintf(stderr, "Failed to create the setup button\n");
@@ -1927,17 +1949,11 @@ char s_friend_code[1024];
     setup_node(2, g.account_username);
     setup_node(2, g.account_about);
     setup_node(2, g.account_submit_button);
-    g.auth_status = add_auth_text(g.auth_page, "", auth_x, form_y + 312,
-                                  LABEL_STYLE_LABEL_LARGE, g.small_font,
-                                  COLOR_MUTED);
-    setup_node(2, g.auth_status);
-    s_tor_setup = add_label(g.auth_page, "", auth_x, form_y + 340,
-                            LABEL_STYLE_LABEL_SMALL, g.small_font,
-                            COLOR_MUTED);
-    AromaNode *auth_footer = add_auth_text(
-        g.auth_page, "Your profile is stored on this device.", 0, card_y + 560,
-        LABEL_STYLE_LABEL_MEDIUM, g.small_font, COLOR_OUTLINE);
-    center_label_x(auth_footer, center_x, g.small_font);
+    setup_node(2, g.terms_checkbox);
+    setup_node(2, add_button(g.auth_page, "Read Terms & Guidelines", auth_x,
+                             card_y + 588, auth_width, 40,
+                             on_open_community_guidelines, NULL,
+                             BUTTON_TYPE_TEXT));
     aroma_node_set_hidden(g.auth_page, true);
 
     if (g.backend.ready) {

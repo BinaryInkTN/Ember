@@ -2,17 +2,36 @@ plugins {
     id 'com.android.application'
 }
 
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+
+def releaseStorePath = System.getenv("EMBER_KEYSTORE_PATH") ?: keystoreProperties.getProperty("storeFile")
+def releaseStorePassword = System.getenv("EMBER_KEYSTORE_PASSWORD") ?: keystoreProperties.getProperty("storePassword")
+def releaseKeyAlias = System.getenv("EMBER_KEY_ALIAS") ?: keystoreProperties.getProperty("keyAlias")
+def releaseKeyPassword = System.getenv("EMBER_KEY_PASSWORD") ?: keystoreProperties.getProperty("keyPassword")
+
+def releaseStoreFile = null
+if (releaseStorePath) {
+    def candidate = new File(releaseStorePath)
+    releaseStoreFile = candidate.isAbsolute() ? candidate : rootProject.file(releaseStorePath)
+}
+def hasReleaseSigning = releaseStoreFile != null && releaseStorePassword && releaseKeyAlias && releaseKeyPassword
+
 android {
-    namespace 'com.example.aromacommunitychat'
-    compileSdk 34
-    ndkVersion '25.2.9519653'
+    namespace 'com.binaryinktn.ember'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    ndkVersion '28.2.13676358'
 
     defaultConfig {
-        applicationId "com.example.aromacommunitychat"
+        applicationId 'com.binaryinktn.ember'
         minSdk 24
-        targetSdk 34
+        targetSdk 36
         versionCode 1
-        versionName "1.0"
+        versionName '0.0.1'
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -24,14 +43,45 @@ android {
             }
         }
     }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseStoreFile
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+
     buildTypes {
         debug {
             debuggable true
         }
+        release {
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 
     packaging {
         jniLibs {
+            // Tor's libtor.so is executed directly from the extracted native
+            // library directory, so libraries must stay extracted on install.
             useLegacyPackaging = true
         }
     }
@@ -44,3 +94,24 @@ android {
     }
 }
 
+gradle.taskGraph.whenReady { graph ->
+    def releaseTasks = [
+        'assembleRelease',
+        'bundleRelease',
+        'installRelease',
+        'packageRelease',
+        'packageReleaseBundle',
+        'signReleaseBundle'
+    ]
+    def needsReleaseSigning = graph.allTasks.any { task ->
+        task.project == project && releaseTasks.contains(task.name)
+    }
+    if (needsReleaseSigning && !hasReleaseSigning) {
+        throw new GradleException(
+            "Ember release signing is not configured. Copy android/keystore.properties.example " +
+            "to android/keystore.properties (gitignored) and set storeFile, storePassword, " +
+            "keyAlias and keyPassword, or set EMBER_KEYSTORE_PATH, EMBER_KEYSTORE_PASSWORD, " +
+            "EMBER_KEY_ALIAS and EMBER_KEY_PASSWORD in the environment."
+        )
+    }
+}

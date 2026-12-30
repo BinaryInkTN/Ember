@@ -458,7 +458,8 @@ static int sheet_message_index(void)
     return -1;
 }
 
-enum { MSG_REPLY, MSG_PIN, MSG_FORWARD, MSG_EDIT, MSG_DELETE };
+enum { MSG_REPLY, MSG_PIN, MSG_FORWARD, MSG_EDIT, MSG_DELETE, MSG_REPORT,
+       MSG_BLOCK };
 
 static void fill_message_sheet(void)
 {
@@ -472,18 +473,33 @@ static void fill_message_sheet(void)
     bool can_manage = is_own_message(message) || !g.backend.ready;
     bool armed = s_armed.channel == s_sheet_msg.channel &&
                  s_armed.id == message->id;
-    const char *labels[] = {
-        "Reply", message->pinned ? "Unpin" : "Pin", "Forward", "Edit",
-        armed ? "Confirm delete" : "Delete"};
-    int count = can_manage ? 5 : 3;
+    struct { int action; const char *label; } items[6];
+    int count = 0;
+    items[count].action = MSG_REPLY;
+    items[count++].label = "Reply";
+    items[count].action = MSG_PIN;
+    items[count++].label = message->pinned ? "Unpin" : "Pin";
+    items[count].action = MSG_FORWARD;
+    items[count++].label = "Forward";
+    if (can_manage) {
+        items[count].action = MSG_EDIT;
+        items[count++].label = "Edit";
+        items[count].action = MSG_DELETE;
+        items[count++].label = armed ? "Confirm delete" : "Delete";
+    } else {
+        items[count].action = MSG_REPORT;
+        items[count++].label = "Report";
+        items[count].action = MSG_BLOCK;
+        items[count++].label = "Block user";
+    }
     int width = sheet_content_width();
     int half = (width - 8) / 2;
     for (int i = 0; i < count; ++i) {
         AromaNode *button = add_button(
-            s_message_actions, labels[i], (i % 2) * (half + 8), (i / 2) * 56,
-            half, 48, on_message_sheet_action, (void *)(intptr_t)i,
-            BUTTON_TYPE_TONAL);
-        if (i == MSG_DELETE && armed && button) {
+            s_message_actions, items[i].label, (i % 2) * (half + 8),
+            (i / 2) * 56, half, 48, on_message_sheet_action,
+            (void *)(intptr_t)items[i].action, BUTTON_TYPE_TONAL);
+        if (items[i].action == MSG_DELETE && armed && button) {
             set_button_type(button, BUTTON_TYPE_FILLED);
             set_button_colors(button, COLOR_ERROR, COLOR_ON_ERROR);
         }
@@ -500,6 +516,22 @@ static bool on_message_sheet_action(AromaNode *node, void *user_data)
     if (index < 0) {
         close_sheets();
         set_status("That message is no longer available.");
+        return true;
+    }
+    ChatChannel *channel = &g.channels[s_sheet_msg.channel];
+    ChatMessage *message = &channel->messages[index];
+    if (action == MSG_REPORT || action == MSG_BLOCK) {
+        int sender = message->sender_id;
+        int channel_id = channel->id;
+        int message_id = message->id;
+        char name[48];
+        snprintf(name, sizeof(name), "%s", message->name);
+        close_sheets();
+        if (action == MSG_BLOCK) {
+            (void)friend_block_user(sender, name, "", "");
+        } else {
+            open_report_sheet(name, sender, channel_id, message_id);
+        }
         return true;
     }
     MessageActionContext *context =

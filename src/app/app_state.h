@@ -55,6 +55,7 @@
 #define APP_WIDTH 390
 #define APP_HEIGHT 680
 #ifdef __ANDROID__
+extern int g_android_top_inset;
 extern int g_android_bottom_inset;
 enum {
     MIC_PERM_IDLE = 0,
@@ -79,10 +80,15 @@ extern atomic_int s_android_picker_state;
 #define MESSAGE_LIMIT 32
 #define PENDING_ATTACHMENT_LIMIT 10
 #define FRIEND_LIMIT 24
+#define BLOCKED_LIMIT 64
 #define REQUEST_LIMIT 16
 #define GUILD_LIMIT 16
 #define CHAT_PAGE_COUNT 7
 #define CHAT_PAGE_NODE_LIMIT 256
+/* Returns a sub-container of `list` with room for `need` more nodes, so long
+   lists stay within AromaUI's AROMA_MAX_CHILD_NODES. Set *chunk to NULL
+   whenever `list` is cleared. */
+AromaNode *list_box(AromaNode *list, AromaNode **chunk, int width, int need);
 #define DELETE_CONFIRM_MS 4000
 #define HISTORY_STEP (MESSAGE_LIMIT / 2)
 #define HISTORY_EDGE_PX 40
@@ -195,6 +201,12 @@ typedef struct FriendActionContext {
     int user_id;
 } FriendActionContext;
 
+typedef struct BlockedEntry {
+    int user_id;
+    char name[48];
+    char username[40];
+} BlockedEntry;
+
 typedef struct VoiceContext {
     int channel_index;
     int channel_id;
@@ -280,6 +292,7 @@ typedef struct App {
     AromaNode *account_username;
     AromaNode *account_about;
     AromaNode *account_submit_button;
+    AromaNode *terms_checkbox;
     AromaNode *auth_page;
     AromaNode *auth_title;
     AromaNode *auth_message;
@@ -381,6 +394,8 @@ typedef struct App {
     ChatGuild guilds[GUILD_LIMIT];
     int friend_count;
     FriendEntry friends[FRIEND_LIMIT];
+    int blocked_count;
+    BlockedEntry blocked[BLOCKED_LIMIT];
     int incoming_count;
     FriendEntry incoming[REQUEST_LIMIT];
     int outgoing_count;
@@ -467,6 +482,7 @@ extern AromaNode *s_notifications_button;
 extern AromaNode *s_clear_activity;
 extern AromaNode *s_fp_status, *s_pin_status, *s_pin_button;
 extern AromaNode *s_info_sheet, *s_message_sheet, *s_message_actions, *s_presence_sheet;
+extern AromaNode *s_blocked_sheet, *s_report_sheet, *s_legal_sheet;
 extern AromaNode *s_friend_qr_sheet;
 extern AromaNode *s_friend_qr_canvas;
 extern AromaNode *s_friend_qr_label;
@@ -627,6 +643,7 @@ bool backend_load_activity(void);
 bool backend_load_workspace(void);
 bool backend_update_preferences(void);
 bool backend_load_friends(void);
+bool backend_load_blocked(void);
 void backend_poll_gateway_and_voice(void);
 void backend_poll_active_room(void);
 void page_history(void);
@@ -698,6 +715,22 @@ bool refresh_friends(void);
 bool on_request_answer(AromaNode *node, void *user_data);
 bool on_friend_remove(AromaNode *node, void *user_data);
 bool on_friend_message(AromaNode *node, void *user_data);
+bool friend_block_user(int user_id, const char *name, const char *username, const char *peer_id);
+bool friend_unblock_user(int user_id);
+void open_blocked_users_sheet(void);
+void rebuild_blocked_users_list(void);
+void open_privacy_policy_sheet(void);
+void open_community_guidelines_sheet(void);
+bool legal_terms_read(void);
+void legal_reset_terms_read(void);
+void legal_tick(void);
+void open_child_safety_sheet(void);
+bool on_open_privacy_policy(AromaNode *node, void *user_data);
+bool on_open_community_guidelines(AromaNode *node, void *user_data);
+bool on_open_child_safety(AromaNode *node, void *user_data);
+bool on_open_support(AromaNode *node, void *user_data);
+void open_report_sheet(const char *reported_name, int reported_user_id,
+                       int channel_id, int message_id);
 bool on_copy_friend_code(AromaNode *node, void *user_data);
 bool on_paste_friend_code(AromaNode *node, void *user_data);
 void poll_qr_scan(void);

@@ -24,7 +24,11 @@ void android_audio_output_flush(void);
 void android_audio_set_earpiece(bool enabled);
 bool android_audio_is_earpiece(void);
 void android_audio_clear_route(void);
+void android_clear_sensitive_cache(void);
 int android_nav_bottom_inset_dp(void);
+int android_top_inset_dp(void);
+int android_window_width_dp(void);
+int android_window_height_dp(void);
 void android_optimize_image(const char *src_path, char *out_path, size_t out_size);
 
 #endif

@@ -635,6 +635,9 @@ static void set_presence(void *user_data)
         set_status("Could not wipe local data.");
         return true;
     }
+#ifdef __ANDROID__
+    android_clear_sensitive_cache();
+#endif
 
     g.backend.ready = false;
     g.test_mode = false;
@@ -643,6 +646,7 @@ static void set_presence(void *user_data)
     g.channel_count = 0;
     g.guild_count = 0;
     g.friend_count = 0;
+    g.blocked_count = 0;
     g.incoming_count = 0;
     g.outgoing_count = 0;
     g.active_channel = -1;
@@ -706,25 +710,27 @@ static void set_presence(void *user_data)
     int width = g.screen_width - g.rail_width;
     bool compact = width < 560;
     int row_height = compact ? 92 : 84;
+    AromaNode *chunk = NULL;
     int card_height = compact ? 82 : 74;
     for (int i = 0; i < g_activity_count; ++i) {
+        AromaNode *box = list_box(g.activity_list, &chunk, width, 12);
         int y = i * row_height + 6;
-        add_card(g.activity_list, 4, y, width - 36, card_height,
+        add_card(box, 4, y, width - 36, card_height,
                  COLOR_SURFACE, 10.0f);
-        add_label(g.activity_list, g_activity_contexts[i].title, 16, y + 8,
+        add_label(box, g_activity_contexts[i].title, 16, y + 8,
                   LABEL_STYLE_LABEL_MEDIUM, g.body_font, COLOR_TEXT);
         char detail[80];
         snprintf(detail, sizeof(detail), "%.*s",
                  compact ? 26 : 52, g_activity_contexts[i].detail);
-        add_label(g.activity_list, detail, 16, y + 28,
+        add_label(box, detail, 16, y + 28,
                   LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
-        add_label(g.activity_list, g_activity_contexts[i].time, 16, y + 50,
+        add_label(box, g_activity_contexts[i].time, 16, y + 50,
                   LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_MUTED);
         int button_x = width - (compact ? 96 : 124);
         if (button_x < 100)
             button_x = 100;
         AromaNode *button = add_icon_button(
-            g.activity_list, AROMA_ICON_OPEN_IN_NEW, "Open conversation",
+            box, AROMA_ICON_OPEN_IN_NEW, "Open conversation",
             button_x, y + (compact ? 30 : 16), 44, on_activity_open,
             &g_activity_contexts[i], BUTTON_TYPE_TEXT);
     }
@@ -804,6 +810,14 @@ static AromaNode *s_settings_list;
 static int s_settings_width;
 
 static void fill_settings(const char *query);
+
+static bool on_blocked_users_clicked(AromaNode *node, void *user_data)
+{
+    (void)node;
+    (void)user_data;
+    open_blocked_users_sheet();
+    return true;
+}
 
 static bool on_toggle_aec(AromaNode *node, void *user_data)
 {
@@ -944,7 +958,8 @@ enum { SET_ACCOUNT, SET_PRESENCE, SET_NOTIFY, SET_THEME, SET_AEC, SET_NS,
 #elif !defined(__EMSCRIPTEN__) && !defined(_WIN32)
        SET_INPUT_DEV, SET_OUTPUT_DEV,
 #endif
-       SET_PASSCODE, SET_BIOMETRIC, SET_CREDITS, SET_ERASE,
+       SET_PASSCODE, SET_BIOMETRIC, SET_BLOCKED, SET_GUIDELINES, SET_PRIVACY,
+       SET_CHILD_SAFETY, SET_SUPPORT, SET_CREDITS, SET_ERASE,
        SET_COUNT };
 static const struct { const char *title, *words, *icon; int group; } SETTINGS[] = {
     {"Friends", "profile account name", "\xee\x9f\xbb", 0},
@@ -961,6 +976,11 @@ static const struct { const char *title, *words, *icon; int group; } SETTINGS[] 
 #endif
     {"App passcode", "security lock pin password", "\xee\xa2\x97", 3},
     {"Biometric unlock", "security fingerprint lock", "\xee\xa4\x8d", 3},
+    {"Blocked users", "safety abuse moderation block report privacy", "\xee\xa1\xb2", 3},
+    {"Community guidelines", "terms rules conduct abuse report legal", "\xee\xa2\x8e", 4},
+    {"Privacy policy", "data privacy policy legal tracking", "\xee\xa2\x97", 4},
+    {"Child safety", "csae csam minors abuse standards report legal", "\xee\xa1\xb2", 4},
+    {"Help & support", "help support issues feedback bug report", "\xee\x9f\xbb", 4},
     {"Credits", "libraries licenses open source attribution opus speex rnnoise tor sqlite", "\xee\xa2\x8e", 4},
     {"Delete everything", "reset erase wipe data danger", "\xee\xa1\xb2", 5},
 };
@@ -1078,6 +1098,27 @@ static void fill_settings(const char *query)
         } else if (i == SET_BIOMETRIC) {
             snprintf(value, sizeof(value), "%s", fp_enabled() ? "On" : "Off");
             action = on_toggle_fingerprint;
+        } else if (i == SET_BLOCKED) {
+            if (g.blocked_count == 1)
+                snprintf(value, sizeof(value), "1 person blocked");
+            else if (g.blocked_count > 1)
+                snprintf(value, sizeof(value), "%d people blocked",
+                         g.blocked_count);
+            else
+                snprintf(value, sizeof(value), "Manage blocked people");
+            action = on_blocked_users_clicked;
+        } else if (i == SET_GUIDELINES) {
+            snprintf(value, sizeof(value), "Rules and prohibited content");
+            action = on_open_community_guidelines;
+        } else if (i == SET_PRIVACY) {
+            snprintf(value, sizeof(value), "How Ember handles your data");
+            action = on_open_privacy_policy;
+        } else if (i == SET_CHILD_SAFETY) {
+            snprintf(value, sizeof(value), "CSAE/CSAM standards & reporting");
+            action = on_open_child_safety;
+        } else if (i == SET_SUPPORT) {
+            snprintf(value, sizeof(value), "Report a problem or get help");
+            action = on_open_support;
         } else if (i == SET_CREDITS) {
             snprintf(value, sizeof(value), "Open-source libraries & cryptography");
         } else if (i == SET_ERASE) {

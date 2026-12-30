@@ -1,5 +1,6 @@
-package com.example.aromacommunitychat;
+package com.binaryinktn.ember;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.Notification;
@@ -103,6 +104,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -155,6 +157,11 @@ public class AromaHelper {
     private static BluetoothAdapter btAdapter = null;
     private static Handler mainHandler = null;
     private static Context appContext = null;
+    private static WeakReference<Activity> activityRef = new WeakReference<>(null);
+    private static volatile int statusBarTopInsetPx = 0;
+    private static volatile int navBarBottomInsetPx = 0;
+    private static volatile boolean insetsCaptured = false;
+    private static boolean audioProfileListenersRegistered = false;
     private static int connectionMode = MODE_AUTO;
     
     private static BluetoothSocket btSocket = null;
@@ -249,15 +256,65 @@ public class AromaHelper {
     
     static {
         mainHandler = new Handler(Looper.getMainLooper());
-        btAdapter = BluetoothAdapter.getDefaultAdapter();
+        try {
+            btAdapter = BluetoothAdapter.getDefaultAdapter();
+        } catch (Throwable t) {
+            btAdapter = null;
+        }
         Log.d(TAG, "Static initialization complete, BluetoothAdapter: " + (btAdapter != null ? "available" : "null"));
     }
-    
+
+    public static void setActivity(Activity activity) {
+        if (activity != null) {
+            activityRef = new WeakReference<>(activity);
+        }
+    }
+
+    private static Activity currentActivity() {
+        return activityRef.get();
+    }
+
     public static void init(Context context) {
+        if (context == null) return;
         Log.d(TAG, "init called with context: " + context);
         appContext = context.getApplicationContext();
-        registerAudioProfileListeners();
+        if (context instanceof Activity) {
+            setActivity((Activity) context);
+        }
+        try {
+            registerAudioProfileListeners();
+        } catch (Throwable t) {
+            Log.w(TAG, "Bluetooth audio profile listeners unavailable", t);
+        }
         Log.d(TAG, "init complete");
+    }
+
+    private static boolean hasBluetoothPermission() {
+        Context ctx = appContext;
+        if (ctx == null) {
+            Activity act = currentActivity();
+            if (act != null) ctx = act;
+        }
+        if (ctx == null) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                return ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                        == PackageManager.PERMISSION_GRANTED;
+            }
+            return ctx.checkSelfPermission(Manifest.permission.BLUETOOTH)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static Intent registerReceiverCompat(Context ctx, BroadcastReceiver receiver,
+                                                 IntentFilter filter) {
+        if (ctx == null || receiver == null || filter == null) return null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        }
+        return ctx.registerReceiver(receiver, filter);
     }
     
     public static void addCallback(BluetoothCallback callback) {
@@ -283,10 +340,18 @@ public class AromaHelper {
     private static void registerAudioProfileListeners() {
         Log.d(TAG, "registerAudioProfileListeners");
         if (appContext == null || btAdapter == null) {
-            Log.e(TAG, "Cannot register audio profile listeners - appContext or btAdapter is null");
+            Log.d(TAG, "Skipping audio profile listeners - appContext or btAdapter is null");
             return;
         }
-        
+        if (!hasBluetoothPermission()) {
+            Log.d(TAG, "Skipping audio profile listeners - Bluetooth permission not granted");
+            return;
+        }
+        if (audioProfileListenersRegistered) {
+            return;
+        }
+
+        try {
         btAdapter.getProfileProxy(appContext, new BluetoothProfile.ServiceListener() {
             @Override
             public void onServiceConnected(int profile, BluetoothProfile proxy) {
@@ -349,9 +414,13 @@ public class AromaHelper {
             }
         }
         
-        appContext.registerReceiver(audioConnectionReceiver, filter);
-        
+        registerReceiverCompat(appContext, audioConnectionReceiver, filter);
+        audioProfileListenersRegistered = true;
         Log.d(TAG, "Audio profile listeners registered");
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not register Bluetooth audio listeners", t);
+            audioProfileListenersRegistered = false;
+        }
     }
     
     private static final BroadcastReceiver audioConnectionReceiver = new BroadcastReceiver() {
@@ -544,8 +613,9 @@ public class AromaHelper {
     public static void startScan(int scanMode) {
         Log.d(TAG, "startScan called with mode: " + scanMode);
         
-        if (btAdapter == null) {
-            Log.e(TAG, "Bluetooth adapter is null");
+        if (btAdapter == null || !hasBluetoothPermission()) {
+            Log.d(TAG, "Bluetooth unavailable or permission not granted");
+            notifyScanFinished();
             return;
         }
         
@@ -628,7 +698,7 @@ public class AromaHelper {
             };
             
             IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_FOUND);
-            appContext.registerReceiver(scanReceiver, filter);
+            registerReceiverCompat(appContext, scanReceiver, filter);
             
             btAdapter.startDiscovery();
             Log.d(TAG, "Started Bluetooth discovery");
@@ -652,9 +722,13 @@ public class AromaHelper {
     public static void stopScan() {
         Log.d(TAG, "stopScan called");
         
-        if (btAdapter != null && btAdapter.isDiscovering()) {
-            btAdapter.cancelDiscovery();
-            Log.d(TAG, "Cancelled discovery");
+        try {
+            if (btAdapter != null && hasBluetoothPermission() && btAdapter.isDiscovering()) {
+                btAdapter.cancelDiscovery();
+                Log.d(TAG, "Cancelled discovery");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not cancel Bluetooth discovery", t);
         }
         
         if (scanReceiver != null && appContext != null) {
@@ -679,8 +753,11 @@ public class AromaHelper {
         Log.d(TAG, "btGetPairedDevices called");
         final ArrayList<String> devices = new ArrayList<>();
         
+        if (!hasBluetoothPermission()) {
+            return new String[0];
+        }
         try {
-            btAdapter = BluetoothAdapter.getDefaultAdapter();
+            if (btAdapter == null) btAdapter = BluetoothAdapter.getDefaultAdapter();
             if (btAdapter == null) {
                 Log.e(TAG, "Bluetooth adapter is null");
                 return new String[0];
@@ -770,7 +847,7 @@ public class AromaHelper {
             };
             
             IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
-            appContext.registerReceiver(pairReceiver, filter);
+            registerReceiverCompat(appContext, pairReceiver, filter);
             
             Method method = device.getClass().getMethod("createBond");
             boolean result = (Boolean) method.invoke(device);
@@ -1477,12 +1554,13 @@ public class AromaHelper {
         }
         
         try {
-            if (appContext != null) {
+            if (appContext != null && audioProfileListenersRegistered) {
                 appContext.unregisterReceiver(audioConnectionReceiver);
             }
         } catch (Exception e) {
             Log.e(TAG, "Error unregistering audio receiver", e);
         }
+        audioProfileListenersRegistered = false;
         
         synchronized (AromaHelper.class) {
             if (toastRunnable != null) {
@@ -1492,15 +1570,19 @@ public class AromaHelper {
         }
         
         if (btAdapter != null && appContext != null) {
-            if (a2dpProfile != null) {
-                btAdapter.closeProfileProxy(BluetoothProfile.A2DP, a2dpProfile);
-                a2dpProfile = null;
-                Log.d(TAG, "A2DP profile proxy closed");
-            }
-            if (headsetProfile != null) {
-                btAdapter.closeProfileProxy(BluetoothProfile.HEADSET, headsetProfile);
-                headsetProfile = null;
-                Log.d(TAG, "Headset profile proxy closed");
+            try {
+                if (a2dpProfile != null) {
+                    btAdapter.closeProfileProxy(BluetoothProfile.A2DP, a2dpProfile);
+                    a2dpProfile = null;
+                    Log.d(TAG, "A2DP profile proxy closed");
+                }
+                if (headsetProfile != null) {
+                    btAdapter.closeProfileProxy(BluetoothProfile.HEADSET, headsetProfile);
+                    headsetProfile = null;
+                    Log.d(TAG, "Headset profile proxy closed");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Could not close Bluetooth profile proxies", t);
             }
         }
         
@@ -1886,7 +1968,7 @@ public class AromaHelper {
             }
             b.setContentTitle(title != null ? title : "");
             b.setContentText(text != null ? text : "");
-            b.setSmallIcon(android.R.drawable.ic_dialog_info);
+            b.setSmallIcon(R.drawable.ic_stat_ember);
             b.setAutoCancel(true);
             mgr.notify(nid, b.build());
         } catch (Exception e) {
@@ -1960,6 +2042,42 @@ public class AromaHelper {
             return cs != null ? cs.toString() : "";
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    private static void deleteRecursive(File file) {
+        if (file == null || !file.exists()) return;
+        try {
+            if (file.isDirectory()) {
+                File[] children = file.listFiles();
+                if (children != null) {
+                    for (File child : children) deleteRecursive(child);
+                }
+            }
+            file.delete();
+        } catch (Throwable t) {
+        }
+    }
+
+    public static void clearSensitiveCache() {
+        if (appContext == null) return;
+        try {
+            File cache = appContext.getCacheDir();
+            if (cache == null) return;
+            File[] files = cache.listFiles();
+            if (files == null) return;
+            for (File file : files) {
+                String name = file.getName();
+                if (file.isDirectory() && "captures".equals(name)) {
+                    deleteRecursive(file);
+                } else if (name.startsWith("aroma_capture_")
+                        || name.startsWith("aroma_pick_")
+                        || name.startsWith("aroma_doc_")
+                        || name.startsWith("chat_opt_")) {
+                    deleteRecursive(file);
+                }
+            }
+        } catch (Throwable t) {
         }
     }
 
@@ -2068,12 +2186,22 @@ public class AromaHelper {
     }
 
     private static Uri captureOutputUri = null;
+    private static File captureOutputFile = null;
 
-    
     public static Uri takeCaptureOutputUri() {
         Uri u = captureOutputUri;
         captureOutputUri = null;
         return u;
+    }
+
+    public static void discardCaptureOutputFile() {
+        if (captureOutputFile != null) {
+            try {
+                if (captureOutputFile.exists()) captureOutputFile.delete();
+            } catch (Exception e) {
+            }
+            captureOutputFile = null;
+        }
     }
 
     // FIX: validate that a JPEG file is complete before accepting it.
@@ -2091,37 +2219,30 @@ public class AromaHelper {
             return false;
         }
     }
-public static void capturePhoto(Activity activity, int requestCode) {
-    if (activity == null) return;
-    try {
-        Uri outUri = null;
+    public static void capturePhoto(Activity activity, int requestCode) {
+        if (activity == null) return;
         try {
-            ContentValues cv = new ContentValues();
-            cv.put(MediaStore.Images.Media.DISPLAY_NAME,
-                   "aroma_capture_" + System.currentTimeMillis() + ".jpg");
-            cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
-            if (Build.VERSION.SDK_INT >= 29) {
-                cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/AromaDemo");
-            }
-            // NO IS_PENDING, NO setClipData — those caused the camera crash.
-            // Just insert the row and hand the URI to the camera.
-            outUri = activity.getContentResolver()
-                    .insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-        } catch (Exception e) {
-            outUri = null;
-        }
-        captureOutputUri = outUri;
-        Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
-        if (outUri != null) {
+            File dir = new File(activity.getCacheDir(), "captures");
+            if (!dir.exists()) dir.mkdirs();
+            File outFile = new File(dir,
+                    "capture_" + System.currentTimeMillis() + ".jpg");
+            Uri outUri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(activity.getPackageName() + ".capture")
+                    .appendPath(outFile.getName())
+                    .build();
+            captureOutputFile = outFile;
+            captureOutputUri = outUri;
+            Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
             intent.putExtra(MediaStore.EXTRA_OUTPUT, outUri);
             intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            activity.startActivityForResult(intent, requestCode);
+        } catch (Exception e) {
+            captureOutputUri = null;
+            discardCaptureOutputFile();
         }
-        activity.startActivityForResult(intent, requestCode);
-    } catch (Exception e) {
-        captureOutputUri = null;
     }
-}
 
     public static void openDocument(Activity activity, String mime, int requestCode) {
         if (activity == null) return;
@@ -3044,28 +3165,102 @@ public static void capturePhoto(Activity activity, int requestCode) {
         }
     }
 
-    public static int getNavBarBottomInsetPx() {
-        Activity act = (appContext instanceof Activity) ? (Activity) appContext : null;
-        if (act == null || act.getWindow() == null) return 0;
+    public static void updateWindowInsets(android.view.WindowInsets insets) {
+        if (insets == null) return;
         try {
-            android.view.View decor = act.getWindow().getDecorView();
-            if (decor == null) return 0;
-            android.view.WindowInsets insets = decor.getRootWindowInsets();
-            if (insets != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    int nav = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom;
-                    if (nav >= 0) return nav;
-                } else {
-                    int stable = insets.getStableInsetBottom();
-                    if (stable >= 0) return stable;
-                }
+            int top = 0;
+            int bottom = 0;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Insets bars = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars()
+                        | android.view.WindowInsets.Type.displayCutout());
+                top = Math.max(0, bars.top);
+                bottom = Math.max(0, bars.bottom);
+            } else {
+                top = Math.max(0, insets.getSystemWindowInsetTop());
+                bottom = Math.max(0, insets.getSystemWindowInsetBottom());
             }
+            statusBarTopInsetPx = top;
+            navBarBottomInsetPx = bottom;
+            insetsCaptured = true;
+        } catch (Throwable t) {
+        }
+    }
+
+    private static void refreshInsets() {
+        Activity act = currentActivity();
+        if (act == null || act.getWindow() == null) return;
+        try {
+            View decor = act.getWindow().getDecorView();
+            if (decor == null) return;
+            android.view.WindowInsets insets = decor.getRootWindowInsets();
+            if (insets != null) updateWindowInsets(insets);
+        } catch (Throwable t) {
+        }
+    }
+
+    private static int fallbackInsetPx(Activity act, String name) {
+        if (act == null) return 0;
+        try {
             android.content.res.Resources res = act.getResources();
-            int id = res.getIdentifier("navigation_bar_height", "dimen", "android");
+            int id = res.getIdentifier(name, "dimen", "android");
             if (id > 0) return res.getDimensionPixelSize(id);
-        } catch (Exception e) {
+        } catch (Throwable t) {
         }
         return 0;
+    }
+
+    public static int getStatusBarTopInsetPx() {
+        refreshInsets();
+        if (insetsCaptured) return statusBarTopInsetPx;
+        return fallbackInsetPx(currentActivity(), "status_bar_height");
+    }
+
+    public static int getNavBarBottomInsetPx() {
+        refreshInsets();
+        if (insetsCaptured) return navBarBottomInsetPx;
+        return fallbackInsetPx(currentActivity(), "navigation_bar_height");
+    }
+
+    private static int[] getWindowSizePx() {
+        Activity act = currentActivity();
+        if (act == null) return new int[]{0, 0};
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Rect bounds = act.getWindowManager()
+                        .getCurrentWindowMetrics().getBounds();
+                return new int[]{bounds.width(), bounds.height()};
+            }
+            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            act.getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+            return new int[]{dm.widthPixels, dm.heightPixels};
+        } catch (Throwable t) {
+            return new int[]{0, 0};
+        }
+    }
+
+    public static int getWindowWidthDp() {
+        Activity act = currentActivity();
+        if (act == null) return 0;
+        try {
+            int px = getWindowSizePx()[0];
+            float density = act.getResources().getDisplayMetrics().density;
+            return density > 0 ? Math.round(px / density) : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    public static int getWindowHeightDp() {
+        Activity act = currentActivity();
+        if (act == null) return 0;
+        try {
+            int px = getWindowSizePx()[1];
+            float density = act.getResources().getDisplayMetrics().density;
+            return density > 0 ? Math.round(px / density) : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
     }
 
     public static String optimizeImageForChat(String srcPath) {
@@ -3404,11 +3599,23 @@ public static void capturePhoto(Activity activity, int requestCode) {
         }
     }
 
+    private static boolean hasUriScheme(String value) {
+        int colon = value.indexOf(':');
+        if (colon <= 0) return false;
+        for (int i = 0; i < colon; i++) {
+            char c = value.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'));
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     public static boolean openUrl(String url) {
         if (appContext == null || url == null) return false;
         try {
             String u = url.trim();
-            if (!u.contains("://")) {
+            if (!u.contains("://") && !hasUriScheme(u)) {
                 u = "https://" + u;
             }
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(u));

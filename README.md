@@ -70,19 +70,47 @@ rendering and vault storage.
 
 ### Android
 
+Android builds require Android SDK 36, build-tools 36.0.0, NDK
+28.2.13676358, and CMake 3.22.1. Use the Aroma CLI for all builds:
+
 ```bash
-# Build for android/linux
-aroma build android/linux
+# Debug build
+aroma build android
 
+# Sideload/run on a device
+aroma run android
 
-# Sideload/run the app
-aroma run android/linux
-
-# Run on emulator for android
+# Run on an emulator
 aroma run android --emu
+
+# Signed release APK
+aroma build android --release
+
+# Signed Android App Bundle for Google Play
+aroma build android --release --aab
 ```
 
-Requires Android SDK 34 and NDK 25.2.9519653.
+Release builds require an upload keystore. Copy
+`android/keystore.properties.example` to `android/keystore.properties`
+(gitignored) and fill it in, or export `EMBER_KEYSTORE_PATH`,
+`EMBER_KEYSTORE_PASSWORD`, `EMBER_KEY_ALIAS`, and `EMBER_KEY_PASSWORD`.
+Release tasks fail clearly if signing material is missing.
+
+See [`docs/play-store.md`](docs/play-store.md) for Play Console metadata, Data
+Safety and content-rating answers, store asset paths (`assets/store/`), and the
+pre-upload checklist. Reviewer test steps are in
+[`docs/reviewer-instructions.md`](docs/reviewer-instructions.md).
+
+### Privacy and legal
+
+- [Privacy Policy](privacy.html) ([Markdown](docs/privacy-policy.md))
+- [Community Guidelines & Terms](terms.html) ([Markdown](docs/community-guidelines.md))
+- [Child Safety Standards](https://binaryinktn.github.io/Ember/terms.html#child-safety)
+- Public URLs: <https://binaryinktn.github.io/Ember/privacy.html>,
+  <https://binaryinktn.github.io/Ember/terms.html>, and
+  <https://binaryinktn.github.io/Ember/terms.html#child-safety>
+- Ember is intended for adults aged 18 and over. Child Safety / CSAM contact:
+  <overflowtn@gmail.com>.
 
 ## Data locations
 

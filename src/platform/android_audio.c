@@ -442,7 +442,7 @@ static void jni_call_audio_route(bool has_arg, bool earpiece)
                     "(Ljava/lang/String;)Ljava/lang/Class;");
                 if (load_cls) {
                     jstring name = (*env)->NewStringUTF(
-                        env, "com.example.aromacommunitychat.AromaHelper");
+                        env, "com.binaryinktn.ember.AromaHelper");
                     jclass helper = (jclass)(*env)->CallObjectMethod(
                         env, cl, load_cls, name);
                     if ((*env)->ExceptionCheck(env)) {
@@ -740,7 +740,66 @@ void android_audio_clear_route(void)
     jni_call_audio_route(false, false);
 }
 
-int android_nav_bottom_inset_dp(void)
+void android_clear_sensitive_cache(void)
+{
+    JavaVM *vm = aroma_android_get_jvm();
+    jobject activity = aroma_android_get_activity();
+    if (!vm || !activity)
+        return;
+    JNIEnv *env = NULL;
+    int detached = 0;
+    jint st = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+    if (st == JNI_EDETACHED) {
+        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK || !env)
+            return;
+        detached = 1;
+    } else if (st != JNI_OK || !env) {
+        return;
+    }
+
+    jclass act_cls = (*env)->GetObjectClass(env, activity);
+    if (act_cls) {
+        jmethodID get_cl = (*env)->GetMethodID(env, act_cls, "getClassLoader",
+                                               "()Ljava/lang/ClassLoader;");
+        if (get_cl) {
+            jobject cl = (*env)->CallObjectMethod(env, activity, get_cl);
+            jclass cl_cls = cl ? (*env)->GetObjectClass(env, cl) : NULL;
+            jmethodID load_cls = cl_cls ? (*env)->GetMethodID(
+                env, cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : NULL;
+            if (load_cls) {
+                jstring name = (*env)->NewStringUTF(
+                    env, "com.binaryinktn.ember.AromaHelper");
+                jclass helper = (jclass)(*env)->CallObjectMethod(
+                    env, cl, load_cls, name);
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->ExceptionClear(env);
+                    helper = NULL;
+                }
+                if (helper) {
+                    jmethodID mid = (*env)->GetStaticMethodID(
+                        env, helper, "clearSensitiveCache", "()V");
+                    if (mid)
+                        (*env)->CallStaticVoidMethod(env, helper, mid);
+                    if ((*env)->ExceptionCheck(env))
+                        (*env)->ExceptionClear(env);
+                    (*env)->DeleteLocalRef(env, helper);
+                }
+                if (name)
+                    (*env)->DeleteLocalRef(env, name);
+            }
+            if (cl_cls)
+                (*env)->DeleteLocalRef(env, cl_cls);
+            if (cl)
+                (*env)->DeleteLocalRef(env, cl);
+        }
+        (*env)->DeleteLocalRef(env, act_cls);
+    }
+
+    if (detached)
+        (*vm)->DetachCurrentThread(vm);
+}
+
+static int android_call_helper_int(const char *method)
 {
     JavaVM *vm = aroma_android_get_jvm();
     jobject activity = aroma_android_get_activity();
@@ -757,7 +816,7 @@ int android_nav_bottom_inset_dp(void)
         return 0;
     }
 
-    int px = 0;
+    int value = 0;
     jclass act_cls = (*env)->GetObjectClass(env, activity);
     if (act_cls) {
         jmethodID get_cl = (*env)->GetMethodID(env, act_cls, "getClassLoader",
@@ -771,7 +830,7 @@ int android_nav_bottom_inset_dp(void)
                     "(Ljava/lang/String;)Ljava/lang/Class;");
                 if (load_cls) {
                     jstring name = (*env)->NewStringUTF(
-                        env, "com.example.aromacommunitychat.AromaHelper");
+                        env, "com.binaryinktn.ember.AromaHelper");
                     jclass helper = (jclass)(*env)->CallObjectMethod(
                         env, cl, load_cls, name);
                     if ((*env)->ExceptionCheck(env)) {
@@ -780,17 +839,25 @@ int android_nav_bottom_inset_dp(void)
                     }
                     if (helper) {
                         jmethodID mid = (*env)->GetStaticMethodID(
-                            env, helper, "getNavBarBottomInsetPx", "()I");
-                        if (mid)
-                            px = (int)(*env)->CallStaticIntMethod(env, helper,
-                                                                  mid);
-                        if ((*env)->ExceptionCheck(env))
+                            env, helper, method, "()I");
+                        if ((*env)->ExceptionCheck(env)) {
                             (*env)->ExceptionClear(env);
+                            mid = NULL;
+                        }
+                        if (mid)
+                            value = (int)(*env)->CallStaticIntMethod(
+                                env, helper, mid);
+                        if ((*env)->ExceptionCheck(env)) {
+                            (*env)->ExceptionClear(env);
+                            value = 0;
+                        }
                         (*env)->DeleteLocalRef(env, helper);
                     }
-                    (*env)->DeleteLocalRef(env, name);
+                    if (name)
+                        (*env)->DeleteLocalRef(env, name);
                 }
-                (*env)->DeleteLocalRef(env, cl_cls);
+                if (cl_cls)
+                    (*env)->DeleteLocalRef(env, cl_cls);
                 (*env)->DeleteLocalRef(env, cl);
             }
         }
@@ -799,15 +866,50 @@ int android_nav_bottom_inset_dp(void)
 
     if (detached)
         (*vm)->DetachCurrentThread(vm);
+    return value;
+}
 
+static int android_helper_dp(const char *method, int max_dp)
+{
+    int px = android_call_helper_int(method);
     if (px <= 0)
         return 0;
     int dp_val = aroma_android_px_to_dp(px);
     if (dp_val < 0)
         dp_val = 0;
-    if (dp_val > 80)
-        dp_val = 80;
+    if (dp_val > max_dp)
+        dp_val = max_dp;
     return dp_val;
+}
+
+int android_nav_bottom_inset_dp(void)
+{
+    return android_helper_dp("getNavBarBottomInsetPx", 80);
+}
+
+int android_top_inset_dp(void)
+{
+    return android_helper_dp("getStatusBarTopInsetPx", 100);
+}
+
+int android_window_width_dp(void)
+{
+    int value = android_call_helper_int("getWindowWidthDp");
+    if (value < 0)
+        value = 0;
+    if (value > 3840)
+        value = 3840;
+    return value;
+}
+
+int android_window_height_dp(void)
+{
+    int value = android_call_helper_int("getWindowHeightDp");
+    if (value < 0)
+        value = 0;
+    if (value > 3840)
+        value = 3840;
+    return value;
 }
 
 void android_optimize_image(const char *src_path, char *out_path, size_t out_size)
@@ -847,7 +949,7 @@ void android_optimize_image(const char *src_path, char *out_path, size_t out_siz
                     "(Ljava/lang/String;)Ljava/lang/Class;");
                 if (load_cls) {
                     jstring name = (*env)->NewStringUTF(
-                        env, "com.example.aromacommunitychat.AromaHelper");
+                        env, "com.binaryinktn.ember.AromaHelper");
                     jclass helper = (jclass)(*env)->CallObjectMethod(
                         env, cl, load_cls, name);
                     if ((*env)->ExceptionCheck(env)) {
@@ -909,7 +1011,11 @@ void android_audio_output_flush(void) {}
 void android_audio_set_earpiece(bool enabled) { (void)enabled; }
 bool android_audio_is_earpiece(void) { return false; }
 void android_audio_clear_route(void) {}
+void android_clear_sensitive_cache(void) {}
 int android_nav_bottom_inset_dp(void) { return 0; }
+int android_top_inset_dp(void) { return 0; }
+int android_window_width_dp(void) { return 0; }
+int android_window_height_dp(void) { return 0; }
 void android_optimize_image(const char *src_path, char *out_path, size_t out_size)
 {
     if (!out_path || out_size == 0)

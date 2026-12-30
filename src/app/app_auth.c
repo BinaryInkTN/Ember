@@ -150,6 +150,9 @@ AromaNode *s_setup_initial;
     if (g.auth_page)
         aroma_node_set_hidden(g.auth_page, false);
     on_setup_name_changed(NULL, "", NULL);
+    if (g.terms_checkbox)
+        aroma_checkbox_set_checked(g.terms_checkbox, false);
+    legal_reset_terms_read();
     set_setup_step(0);
 }
 
@@ -168,6 +171,16 @@ AromaNode *s_setup_initial;
     aroma_textbox_set_error(g.account_name, false, NULL);
     if (!g.backend_available) {
         set_auth_status("Local storage is unavailable.", true);
+        return true;
+    }
+    /* Terms must be read and accepted before an account exists. */
+    if (!legal_terms_read()) {
+        set_auth_status("Read the Terms to the end first.", true);
+        open_community_guidelines_sheet();
+        return true;
+    }
+    if (!aroma_checkbox_is_checked(g.terms_checkbox)) {
+        set_auth_status("Accept the Terms to continue.", true);
         return true;
     }
     set_auth_status("Setting up…", false);

@@ -137,6 +137,7 @@ typedef struct P2PPendingSignal {
 
 static cJSON *g_store = NULL;
 static cJSON *g_identity = NULL;
+static bool blocked_user_id(int user_id);
 static bool g_storage_ready = false;
 static bool g_store_dirty = false;
 static bool g_identity_dirty = false;
@@ -996,6 +997,7 @@ static cJSON *create_default_store(void)
     cJSON_AddArrayToObject(root, "outgoing");
     cJSON_AddArrayToObject(root, "knownPeers");
     cJSON_AddArrayToObject(root, "attachments");
+    cJSON_AddArrayToObject(root, "blocked");
 
     return root;
 }
@@ -1019,6 +1021,7 @@ static void ensure_store_shape(void)
     ensure_array(g_store, "outgoing");
     ensure_array(g_store, "knownPeers");
     ensure_array(g_store, "attachments");
+    ensure_array(g_store, "blocked");
 
     for (int i = cJSON_GetArraySize(guilds) - 1; i >= 0; --i) {
         cJSON *guild = cJSON_GetArrayItem(guilds, i);
@@ -1352,9 +1355,12 @@ static cJSON *channel_last_top_message(cJSON *channel)
     if (!cJSON_IsArray(messages))
         return NULL;
     int count = cJSON_GetArraySize(messages);
-    if (count < 1)
-        return NULL;
-    return cJSON_GetArrayItem(messages, count - 1);
+    for (int i = count - 1; i >= 0; --i) {
+        cJSON *msg = cJSON_GetArrayItem(messages, i);
+        if (!blocked_user_id(json_int(msg, "senderId", 0)))
+            return msg;
+    }
+    return NULL;
 }
 
 static void message_preview(const cJSON *msg, char *out, size_t out_size)
@@ -1388,6 +1394,8 @@ static int channel_unread_count(cJSON *channel)
     cJSON *msg = NULL;
     cJSON_ArrayForEach(msg, messages) {
         if (json_int(msg, "senderId", 0) == g_self_user_id)
+            continue;
+        if (blocked_user_id(json_int(msg, "senderId", 0)))
             continue;
         if (last_read_at[0] &&
             strcmp(jstr(msg, "createdAt", ""), last_read_at) <= 0)
@@ -1522,6 +1530,8 @@ static bool message_insert(cJSON *channel, cJSON *msg)
 static cJSON *message_duplicate_for_view(cJSON *channel, cJSON *msg)
 {
     (void)channel;
+    if (blocked_user_id(json_int(msg, "senderId", 0)))
+        return NULL;
     cJSON *copy = cJSON_Duplicate(msg, true);
     if (!copy)
         return NULL;
@@ -2808,6 +2818,27 @@ static void dm_set_hidden(int user_id, bool hidden)
     g_event_flags |= P2P_EVENT_CHANNELS;
 }
 
+
+static cJSON *blocked_entry_find(int user_id)
+{
+    if (user_id < 1)
+        return NULL;
+    cJSON *entry = NULL;
+    cJSON_ArrayForEach(entry, ensure_array(g_store, "blocked"))
+        if (json_int(entry, "id", 0) == user_id)
+            return entry;
+    return NULL;
+}
+
+static bool blocked_user_id(int user_id)
+{
+    return blocked_entry_find(user_id) != NULL;
+}
+
+static bool conn_is_blocked(const P2PConn *conn)
+{
+    return conn && blocked_user_id(conn->user_id);
+}
 
 static bool is_friend(int user_id)
 {
@@ -4716,6 +4747,8 @@ static void handle_conn_message_inner(P2PConn *conn, cJSON *root)
         return;
     }
     if (!conn->hello_received)
+        return;
+    if (conn_is_blocked(conn))
         return;
     P2PPeer *alive = peer_find_by_id(conn->peer_id);
     if (alive) {
@@ -6825,6 +6858,8 @@ static cJSON *api_dms_get(void)
     cJSON_ArrayForEach(dm, dms) {
         if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dm, "hidden")))
             continue;
+        if (blocked_user_id(json_int(dm, "peerUserId", 0)))
+            continue;
         cJSON *summary = dm_summary_with_presence(dm);
         if (summary)
             cJSON_AddItemToArray(channels, summary);
@@ -6842,6 +6877,10 @@ static cJSON *api_dm_create(P2PClient *client, const cJSON *body)
     }
     if (recipient_id == g_self_user_id) {
         set_error(client, "You cannot start a direct message with yourself.");
+        return NULL;
+    }
+    if (blocked_user_id(recipient_id)) {
+        set_error(client, "You have blocked this user. Unblock them first.");
         return NULL;
     }
     char peer_id[64], name[64], username[64];
@@ -6881,6 +6920,8 @@ static bool contains_nocase(const char *text, const char *query)
 
 static bool message_matches(const cJSON *msg, const char *query)
 {
+    if (blocked_user_id(json_int(msg, "senderId", 0)))
+        return false;
     if (!query[0])
         return true;
     const cJSON *author = cJSON_GetObjectItemCaseSensitive(msg, "author");
@@ -6954,6 +6995,11 @@ static cJSON *api_channel_message_create(P2PClient *client, int channel_id,
     cJSON *channel = channel_find_any(channel_id, &is_dm, &owner);
     if (!channel) {
         set_error(client, "Channel not found.");
+        return NULL;
+    }
+    if (is_dm && owner &&
+        blocked_user_id(json_int(owner, "peerUserId", 0))) {
+        set_error(client, "You have blocked this user. Unblock them first.");
         return NULL;
     }
     const char *content = jstr(body, "content", "");
@@ -7326,8 +7372,13 @@ static cJSON *friend_requests_payload(cJSON *array)
         cJSON_AddNumberToObject(wrap, "id", json_int(entry, "id", 0));
         cJSON_AddStringToObject(wrap, "createdAt",
                                 jstr(entry, "createdAt", ""));
-        cJSON *copy =
-            friend_user_copy(cJSON_GetObjectItemCaseSensitive(entry, "user"));
+        cJSON *stored_user =
+            cJSON_GetObjectItemCaseSensitive(entry, "user");
+        if (blocked_user_id(json_int(stored_user, "id", 0))) {
+            cJSON_Delete(wrap);
+            continue;
+        }
+        cJSON *copy = friend_user_copy(stored_user);
         if (copy)
             cJSON_AddItemToObject(wrap, "user", copy);
         cJSON_AddItemToArray(out, wrap);
@@ -7342,6 +7393,8 @@ static cJSON *api_friends_get(void)
     cJSON *friends = ensure_array(g_store, "friends");
     cJSON *friend_entry = NULL;
     cJSON_ArrayForEach(friend_entry, friends) {
+        if (blocked_user_id(json_int(friend_entry, "id", 0)))
+            continue;
         cJSON *copy = friend_user_copy(friend_entry);
         if (copy)
             cJSON_AddItemToArray(friends_out, copy);
@@ -7445,6 +7498,10 @@ static cJSON *api_friend_qr_add(P2PClient *client, const cJSON *body)
     if (strcmp(info.peer_id, g_self_peer_id) == 0 ||
         info.user_id == g_self_user_id) {
         set_error(client, "You cannot add yourself as a friend.");
+        return NULL;
+    }
+    if (blocked_user_id(info.user_id)) {
+        set_error(client, "You have blocked this user. Unblock them first.");
         return NULL;
     }
 
@@ -7693,6 +7750,10 @@ static cJSON *api_friend_request_create(P2PClient *client, const cJSON *body)
         set_error(client, "You cannot add yourself as a friend.");
         return NULL;
     }
+    if (blocked_user_id(target_uid)) {
+        set_error(client, "You have blocked this user. Unblock them first.");
+        return NULL;
+    }
     cJSON *friends = ensure_array(g_store, "friends");
     if (friend_entry_find(friends, target_uid)) {
         set_error(client, "You are already friends.");
@@ -7886,6 +7947,184 @@ static cJSON *api_friend_remove(P2PClient *client, int user_id)
     return cJSON_CreateObject();
 }
 
+static void remove_request_for_user(cJSON *array, int user_id)
+{
+    if (!cJSON_IsArray(array))
+        return;
+    cJSON *entry = request_find_user(array, user_id);
+    while (entry) {
+        array_remove_pointer(array, entry);
+        entry = request_find_user(array, user_id);
+    }
+}
+
+static cJSON *blocked_entry_payload(const cJSON *entry)
+{
+    cJSON *out = cJSON_CreateObject();
+    if (!out || !entry)
+        return out;
+    cJSON_AddNumberToObject(out, "id", json_int(entry, "id", 0));
+    cJSON_AddStringToObject(out, "displayName",
+                            jstr(entry, "displayName", "Blocked user"));
+    cJSON_AddStringToObject(out, "username", jstr(entry, "username", ""));
+    cJSON_AddStringToObject(out, "peerId", jstr(entry, "peerId", ""));
+    cJSON_AddStringToObject(out, "blockedAt", jstr(entry, "blockedAt", ""));
+    return out;
+}
+
+static cJSON *api_blocks_get(void)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *items = cJSON_CreateArray();
+    if (!root || !items) {
+        cJSON_Delete(root);
+        cJSON_Delete(items);
+        return NULL;
+    }
+    cJSON *entry = NULL;
+    cJSON_ArrayForEach(entry, ensure_array(g_store, "blocked")) {
+        cJSON *copy = blocked_entry_payload(entry);
+        if (copy)
+            cJSON_AddItemToArray(items, copy);
+    }
+    cJSON_AddItemToObject(root, "blocked", items);
+    return root;
+}
+
+static cJSON *api_block_add(P2PClient *client, const cJSON *body)
+{
+    int user_id = json_int(body, "userId", json_int(body, "id", 0));
+    if (user_id < 1) {
+        set_error(client, "Invalid user.");
+        return NULL;
+    }
+    if (user_id == g_self_user_id) {
+        set_error(client, "You cannot block yourself.");
+        return NULL;
+    }
+    cJSON *existing = blocked_entry_find(user_id);
+    if (existing)
+        return blocked_entry_payload(existing);
+
+    char peer_id[64] = "";
+    char name[64] = "";
+    char username[64] = "";
+    const char *body_peer = jstr(body, "peerId", "");
+    const char *body_name = jstr(body, "displayName",
+                                 jstr(body, "name", ""));
+    const char *body_username = jstr(body, "username", "");
+    copy_text(peer_id, sizeof(peer_id), body_peer);
+    copy_text(name, sizeof(name), body_name);
+    copy_text(username, sizeof(username), body_username);
+
+    char lookup_peer[64] = "";
+    char lookup_name[64] = "";
+    char lookup_username[64] = "";
+    if (lookup_known_peer_by_user(user_id, lookup_peer,
+                                  sizeof(lookup_peer), lookup_name,
+                                  sizeof(lookup_name), lookup_username,
+                                  sizeof(lookup_username))) {
+        if (!peer_id[0])
+            copy_text(peer_id, sizeof(peer_id), lookup_peer);
+        if (!name[0])
+            copy_text(name, sizeof(name), lookup_name);
+        if (!username[0])
+            copy_text(username, sizeof(username), lookup_username);
+    }
+    cJSON *dm = dm_find_by_user_id(user_id);
+    if (dm) {
+        if (!peer_id[0])
+            copy_text(peer_id, sizeof(peer_id),
+                      jstr(dm, "peerPeerId", ""));
+        if (!name[0])
+            copy_text(name, sizeof(name), jstr(dm, "peerName", ""));
+        if (!username[0])
+            copy_text(username, sizeof(username),
+                      jstr(dm, "peerUsername", ""));
+    }
+    cJSON *friend_entry =
+        friend_entry_find(ensure_array(g_store, "friends"), user_id);
+    if (friend_entry) {
+        if (!peer_id[0])
+            copy_text(peer_id, sizeof(peer_id),
+                      jstr(friend_entry, "peerId", ""));
+        if (!name[0])
+            copy_text(name, sizeof(name),
+                      jstr(friend_entry, "displayName", ""));
+        if (!username[0])
+            copy_text(username, sizeof(username),
+                      jstr(friend_entry, "username", ""));
+    }
+    P2PPeer *live = peer_find_by_user_id(user_id);
+    if (live) {
+        if (!peer_id[0])
+            copy_text(peer_id, sizeof(peer_id), live->peer_id);
+        if (!name[0])
+            copy_text(name, sizeof(name), live->display_name);
+        if (!username[0])
+            copy_text(username, sizeof(username), live->username);
+    }
+    if (!name[0])
+        copy_text(name, sizeof(name), "Blocked user");
+
+    char created[32];
+    now_iso(created, sizeof(created));
+    cJSON *entry = cJSON_CreateObject();
+    if (!entry) {
+        set_error(client, "Could not block this user.");
+        return NULL;
+    }
+    cJSON_AddNumberToObject(entry, "id", user_id);
+    cJSON_AddStringToObject(entry, "displayName", name);
+    cJSON_AddStringToObject(entry, "username", username);
+    cJSON_AddStringToObject(entry, "peerId", peer_id);
+    cJSON_AddStringToObject(entry, "blockedAt", created);
+    cJSON_AddItemToArray(ensure_array(g_store, "blocked"), entry);
+
+    cJSON *friends = ensure_array(g_store, "friends");
+    cJSON *friend_row = friend_entry_find(friends, user_id);
+    if (friend_row)
+        array_remove_pointer(friends, friend_row);
+    remove_request_for_user(ensure_array(g_store, "incoming"), user_id);
+    remove_request_for_user(ensure_array(g_store, "outgoing"), user_id);
+    dm_set_hidden(user_id, true);
+    for (int i = 0; i < P2P_MAX_CONNS; ++i) {
+        P2PConn *c = &g_conns[i];
+        if (!c->used)
+            continue;
+        if (c->user_id == user_id ||
+            (peer_id[0] && strcmp(c->peer_id, peer_id) == 0))
+            conn_close(c);
+    }
+    save_store();
+    g_event_flags |= P2P_EVENT_FRIENDS | P2P_EVENT_CHANNELS |
+                     P2P_EVENT_PRESENCE | P2P_EVENT_MESSAGES;
+    cJSON *out = blocked_entry_payload(entry);
+    if (out)
+        cJSON_AddStringToObject(out, "status", "blocked");
+    return out;
+}
+
+static cJSON *api_block_remove(P2PClient *client, int user_id)
+{
+    if (user_id < 1) {
+        set_error(client, "Invalid user.");
+        return NULL;
+    }
+    cJSON *entry = blocked_entry_find(user_id);
+    if (!entry) {
+        set_error(client, "Blocked user not found.");
+        return NULL;
+    }
+    array_remove_pointer(ensure_array(g_store, "blocked"), entry);
+    if (dm_find_by_user_id(user_id))
+        dm_set_hidden(user_id, false);
+    save_store();
+    g_event_flags |= P2P_EVENT_FRIENDS | P2P_EVENT_CHANNELS |
+                     P2P_EVENT_PRESENCE | P2P_EVENT_MESSAGES;
+    return cJSON_CreateObject();
+}
+
 static int activity_compare_desc(const void *a, const void *b)
 {
     const cJSON *ia = *(const cJSON *const *)a;
@@ -7959,6 +8198,7 @@ static cJSON *api_activity_get(void)
                 if (count >= 128)
                     continue;
                 if (json_int(msg, "senderId", 0) == g_self_user_id ||
+                    blocked_user_id(json_int(msg, "senderId", 0)) ||
                     activity_is_cleared(channel, msg))
                     continue;
                 cJSON *item = cJSON_CreateObject();
@@ -7992,12 +8232,16 @@ static cJSON *api_activity_get(void)
     cJSON *dms = ensure_array(g_store, "dms");
     cJSON *dm = NULL;
     cJSON_ArrayForEach(dm, dms) {
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dm, "hidden")) ||
+            blocked_user_id(json_int(dm, "peerUserId", 0)))
+            continue;
         cJSON *messages = channel_messages(dm);
         cJSON *msg = NULL;
         cJSON_ArrayForEach(msg, messages) {
             if (count >= 128)
                 continue;
             if (json_int(msg, "senderId", 0) == g_self_user_id ||
+                blocked_user_id(json_int(msg, "senderId", 0)) ||
                 activity_is_cleared(dm, msg))
                 continue;
             cJSON *item = cJSON_CreateObject();
@@ -8236,6 +8480,23 @@ cJSON *p2p_request(P2PClient *client, const char *method, const char *path,
                                           false);
         }
         set_error(client, "Unknown message action.");
+        return NULL;
+    }
+
+    if (strcmp(tok[1], "blocks") == 0) {
+        if (n == 2 && method_is(method, "GET"))
+            return api_blocks_get();
+        if (n == 2 && method_is(method, "POST"))
+            return api_block_add(client, body);
+        if (n == 3 && method_is(method, "DELETE")) {
+            int user_id = parse_int_token(tok[2]);
+            if (user_id < 1) {
+                set_error(client, "Invalid user.");
+                return NULL;
+            }
+            return api_block_remove(client, user_id);
+        }
+        set_error(client, "Unknown block action.");
         return NULL;
     }
 
@@ -8673,6 +8934,9 @@ bool p2p_factory_reset(P2PClient *client)
     (void)writer_take_failure();
     local_db_close();
     if (g_data_dir[0]) {
+        /* Drop the wrapped vault key and keystore alias before a fresh
+         * profile recreates them on the next load. */
+        (void)vault_wipe(g_data_dir);
         char path[640];
         snprintf(path, sizeof(path), "%s/aroma_community_chat.db", g_data_dir);
         unlink(path);

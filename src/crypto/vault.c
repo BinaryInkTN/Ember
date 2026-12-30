@@ -253,7 +253,7 @@ static bool jni_get_helper(JNIEnv **env_out, jobject *activity_out,
     jmethodID load_cls = cl_cls ? (*env)->GetMethodID(
         env, cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : NULL;
     jstring name = load_cls ? (*env)->NewStringUTF(
-        env, "com.example.aromacommunitychat.AromaHelper") : NULL;
+        env, "com.binaryinktn.ember.AromaHelper") : NULL;
     jclass helper = name ? (jclass)(*env)->CallObjectMethod(env, cl, load_cls, name) : NULL;
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);

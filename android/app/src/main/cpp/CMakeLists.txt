@@ -10,6 +10,9 @@ set(FT_DISABLE_PNG TRUE CACHE BOOL "" FORCE)
 set(FT_DISABLE_BROTLI TRUE CACHE BOOL "" FORCE)
 add_subdirectory("${AROMA_ROOT}/vendors/freetype" freetype_build)
 
+# Keep NDK r28+ compatibility shims ahead of the sysroot headers for the SDK.
+include_directories(BEFORE "${CMAKE_CURRENT_LIST_DIR}/compat")
+
 add_subdirectory("${AROMA_ROOT}/vendors/sqlite3" sqlite3_build)
 add_subdirectory("${AROMA_ROOT}/src" aroma_lib)
 
@@ -93,6 +96,8 @@ add_library(aroma_app SHARED
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/app/app_nav.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/app/image_viewer.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/app/passcode.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/app/legal_content.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/app/legal_ui.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/chat/chat_backend.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/chat/chat_channels.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../../src/chat/chat_messages.c"
@@ -167,3 +172,13 @@ target_link_libraries(aroma_app PRIVATE
     dl
     m
 )
+
+# Android 15+ supports 16 KB page-size devices. Align every shared object this
+# project links to 16 KB boundaries (NDK r28 also does this by default, but
+# make it explicit so older toolchains cannot silently regress).
+if(ANDROID)
+    target_link_options(aroma_app PRIVATE
+        "-Wl,-z,max-page-size=16384"
+        "-Wl,-z,common-page-size=16384"
+    )
+endif()

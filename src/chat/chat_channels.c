@@ -278,10 +278,12 @@ static const ChatGuild *owned_guild(int id)
         }
     }
 
+    AromaNode *chunk = NULL;
     int row = 0;
     int head_px = 0, group_first = -1;
     const char *group = NULL;
     for (int i = 0; i < g.channel_count; ++i) {
+        AromaNode *box = list_box(g.channel_list, &chunk, list_w, 16);
         ChatChannel *channel = &g.channels[i];
         if ((!g.mobile_layout && channel->direct != g.direct_mode) ||
             (g.mobile_layout && s_chat_filter &&
@@ -300,13 +302,13 @@ static const ChatGuild *owned_guild(int id)
                          name[0] ? name : "Rooms");
                 bool can_add = !channel->direct &&
                                owned_guild(channel->guild_id) != NULL;
-                add_button(g.channel_list, head, 8,
+                add_button(box, head, 8,
                            s_list_top_offset + row * 72 + head_px,
                            list_w - (can_add ? 72 : 16), 48,
                            on_category_clicked, (void *)(intptr_t)i,
                            BUTTON_TYPE_TEXT);
                 if (can_add)
-                    add_button(g.channel_list, "+", list_w - 56,
+                    add_button(box, "+", list_w - 56,
                                s_list_top_offset + row * 72 + head_px, 48, 48,
                                on_new_channel_clicked,
                                (void *)(intptr_t)channel->guild_id,
@@ -320,9 +322,9 @@ static const ChatGuild *owned_guild(int id)
         int y = s_list_top_offset + row * 72 + head_px;
         bool unread = channel->unread_count > 0 && i != g.active_channel;
         if (i == g.active_channel)
-            add_card(g.channel_list, 8, y + 4, list_w - 16, 64,
+            add_card(box, 8, y + 4, list_w - 16, 64,
                      COLOR_SURFACE_HIGH, 20.0f);
-        add_avatar(g.channel_list, channel->name, 16, y + 12, 48, channel->id);
+        add_avatar(box, channel->name, 16, y + 12, 48, channel->id);
         int chars = (list_w - 136) / 7;
         if (chars < 8)
             chars = 8;
@@ -331,7 +333,7 @@ static const ChatGuild *owned_guild(int id)
                                   : channel->topic;
         char text[180];
         snprintf(text, sizeof(text), "%.*s", chars, channel->name);
-        add_label(g.channel_list, text, 76, y + 16, LABEL_STYLE_LABEL_MEDIUM,
+        add_label(box, text, 76, y + 16, LABEL_STYLE_LABEL_MEDIUM,
                   g.body_font, COLOR_TEXT);
 
         size_t cut = strlen(preview);
@@ -342,22 +344,22 @@ static const ChatGuild *owned_guild(int id)
         }
         snprintf(text, sizeof(text), "%.*s%s", (int)cut, preview,
                  preview[cut] ? "\u2026" : "");
-        add_label(g.channel_list, text, 76, y + 40, LABEL_STYLE_LABEL_SMALL,
+        add_label(box, text, 76, y + 40, LABEL_STYLE_LABEL_SMALL,
                   g.small_font, unread ? COLOR_TEXT : COLOR_MUTED);
-        add_label(g.channel_list, channel->last_message_time, list_w - 58,
+        add_label(box, channel->last_message_time, list_w - 58,
                   y + 16, LABEL_STYLE_LABEL_SMALL, g.small_font,
                   unread ? COLOR_PRIMARY : COLOR_MUTED);
         if (unread) {
-            add_card(g.channel_list, list_w - 36, y + 38, 22, 22,
+            add_card(box, list_w - 36, y + 38, 22, 22,
                      COLOR_PRIMARY, 11.0f);
             snprintf(text, sizeof(text), "%d",
                      channel->unread_count > 99 ? 99 : channel->unread_count);
-            add_label(g.channel_list, text, list_w - 29, y + 41,
+            add_label(box, text, list_w - 29, y + 41,
                       LABEL_STYLE_LABEL_SMALL, g.small_font, COLOR_ON_PRIMARY);
         }
         g.channel_contexts[i].channel_index = i;
 
-        AromaNode *button = add_button(g.channel_list, "", 0, y, list_w, 72,
+        AromaNode *button = add_button(box, "", 0, y, list_w, 72,
                                        on_channel_selected,
                                        &g.channel_contexts[i],
                                        BUTTON_TYPE_TEXT);

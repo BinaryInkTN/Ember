@@ -68,6 +68,8 @@ add_executable(22_community_chat
     src/app/app_nav.c
     src/app/image_viewer.c
     src/app/passcode.c
+    src/app/legal_content.c
+    src/app/legal_ui.c
     src/chat/chat_backend.c
     src/chat/chat_channels.c
     src/chat/chat_messages.c

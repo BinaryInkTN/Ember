@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ember Privacy Policy</title>
+<style>
+:root{color-scheme:dark;--bg:#120d0b;--surface:#1e1613;--line:#3a2a23;--text:#f4e7e0;--muted:#c7ada0;--primary:#ffb68c;--link:#ffd0b3}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.65 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:var(--link);text-decoration-thickness:1px;text-underline-offset:2px}
+a:hover{color:#fff}
+header{border-bottom:1px solid var(--line);background:rgba(18,13,11,.92);backdrop-filter:blur(8px);position:sticky;top:0;z-index:2}
+.wrap{max-width:900px;margin:0 auto;padding:0 22px}
+header .wrap{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:58px}
+.brand{display:inline-flex;align-items:center;gap:8px;color:var(--text);text-decoration:none;font-weight:700;letter-spacing:.01em}
+.brand svg{width:24px;height:24px;fill:var(--primary)}
+nav{display:flex;gap:16px;font-size:14px;flex-wrap:wrap}
+nav a{color:var(--muted);text-decoration:none}
+nav a:hover{color:var(--text)}
+main{padding:38px 0 48px}
+h1{font-size:clamp(2rem,5vw,3rem);line-height:1.1;margin:0 0 8px;letter-spacing:-.02em}
+h2{font-size:1.35rem;line-height:1.25;margin:34px 0 10px;color:var(--primary)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p,ul,ol{margin:0 0 14px}
+ul,ol{padding-left:1.35em}
+li{margin:4px 0}
+.meta{color:var(--muted);font-size:14px;margin-bottom:24px}
+.summary{background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--primary);border-radius:12px;padding:18px 20px;margin:24px 0}
+.summary p:last-child{margin-bottom:0}
+.note{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:18px 0;color:var(--muted)}
+footer{border-top:1px solid var(--line);padding:24px 0 36px;color:var(--muted);font-size:14px}
+footer .links{display:flex;flex-wrap:wrap;gap:14px;margin-bottom:8px}
+@media (max-width:640px){header .wrap{align-items:flex-start;padding:12px 18px;flex-direction:column;gap:8px}nav{gap:12px}main{padding-top:26px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <a class="brand" href="website.html">
+      <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M160-400q0-116 71.5-225T428-811q17-11 34.5-.5T480-780v72q0 34 23.5 57t57.5 23q18 0 33.5-7.5T622-658q8-9 18-12.5t19 2.5q66 45 103.5 116T800-400q0 95-49 171.5T622-113q23-26 35.5-58t12.5-67q0-38-14-71.5T615-370L480-502 346-370q-28 27-42 60.5T290-238q0 35 12.5 67t35.5 58q-80-39-129-115.5T160-400Zm320-18 92 90q18 18 28 41t10 49q0 53-38 90.5T480-110q-54 0-92-37.5T350-238q0-26 9.5-49t28.5-41l92-90Z"/></svg>
+      Ember
+    </a>
+    <nav aria-label="Legal pages">
+      <a href="website.html">Home</a>
+      <a href="privacy.html" aria-current="page">Privacy Policy</a>
+      <a href="terms.html">Community Guidelines &amp; Terms</a>
+      <a href="terms.html#child-safety">Child Safety</a>
+      <a href="https://github.com/BinaryInkTN/Ember/issues" target="_blank" rel="noopener">Support</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <h1>Privacy Policy</h1>
+  <p class="meta">Effective date: December 29, 2026 · Last updated: December 29, 2026</p>
+
+  <div class="summary">
+    <p><strong>The short version:</strong> Ember is a local-first, peer-to-peer messenger for adults aged 18 and over. The developer does not operate a server that receives your profile, messages, files, or calls, and does not include analytics, advertising, or tracking SDKs. Your data is stored on your device and sent directly to the people you choose to communicate with over the Tor network.</p>
+  </div>
+
+  <p>This Privacy Policy explains how the Ember application for Android and related open-source software (collectively, “Ember”, “the app”, “we”, “us”, or “our”) handles information. Ember is developed by the BinaryInkTN project. If you have questions or requests, contact us by email at <a href="mailto:overflowtn@gmail.com">overflowtn@gmail.com</a> or through the <a href="https://github.com/BinaryInkTN/Ember/issues" target="_blank" rel="noopener">Ember issue tracker</a>.</p>
+
+  <h2>1. Information you provide and how it is used</h2>
+  <h3>Profile and local account</h3>
+  <p>When you set up Ember you may create a local profile containing display name, username, status/presence, an optional “about” field, and accent color. This profile is stored locally on your device. No email address, phone number, password, or developer-operated account is required to use Ember. Your profile information is shared only with peers you add or communicate with, as needed to show who is speaking and to route friend requests and calls. To change profile details, use <strong>Settings → Delete everything</strong> to erase the local profile and create a new one.</p>
+  <h3>Messages and content</h3>
+  <p>Messages, replies, edits, pinned messages, attachments, photos, files, and voice notes you send are stored locally in Ember’s encrypted local database and transmitted directly to the intended recipients. Ember uses end-to-end encryption (X25519 key agreement, HKDF-SHA256, and ChaCha20-Poly1305) for peer connections. The developer does not receive or store copies of your messages or files.</p>
+  <h3>Calls and voice</h3>
+  <p>Voice calls, voice notes, and related call signaling are handled between participants. Audio is captured only when you start a call or record a voice note. Calls and voice notes are transmitted to the participants you choose. The developer does not operate a call server or record your calls.</p>
+  <h3>Friends, rooms, and activity</h3>
+  <p>Friend requests, friend lists, servers/rooms, room membership information, read receipts, typing indicators, pins, and activity summaries are stored locally and exchanged with relevant peers or room participants to provide the service.</p>
+
+  <h2>2. Device permissions and platform features</h2>
+  <ul>
+    <li><strong>Microphone:</strong> used only when you record a voice note or join a voice call. You can deny or revoke this permission in Android settings; voice features will not work without it.</li>
+    <li><strong>Internet and network state:</strong> used to connect to the Tor network and communicate with peers, and to detect connectivity changes.</li>
+    <li><strong>Biometric authentication:</strong> used only if you enable biometric unlock. Biometric data is handled by your device’s secure hardware and is never sent to Ember or the developer.</li>
+    <li><strong>Camera, photos, files, and QR codes:</strong> Ember has no direct camera, contacts, or storage permission for your media library. When you choose to attach a file, take a photo, or scan a QR code, the action is handled through Android’s system picker or camera app, and only the item you select is passed to Ember.</li>
+  </ul>
+  <p>Ember does not request location, contacts, calendar, SMS, call-log, or advertising permissions.</p>
+
+  <h2>3. How information is shared</h2>
+  <ul>
+    <li><strong>With people you choose:</strong> messages, files, voice notes, profile details, presence, friend requests, and call data are sent to the recipients or room participants you interact with. Information you post in a group room is available to other members of that room.</li>
+    <li><strong>Through the Tor network:</strong> Ember is designed to route connections over Tor. Tor relays can see limited network metadata (such as connection timing and volume) but cannot read end-to-end encrypted message contents. As with any network, your device, operating system, and the recipient’s device may reveal information outside Ember’s control.</li>
+    <li><strong>Reports and support by email or GitHub:</strong> If you choose <strong>Report</strong> on a message or open <strong>Settings → Help &amp; safety</strong>, Ember opens an in-app report sheet where you can send report details by email to <a href="mailto:overflowtn@gmail.com">overflowtn@gmail.com</a>, open a GitHub issue form in your browser, or copy the report details. If you choose email, your email app and email provider transmit the message to us; we use it only to review safety or support requests and respond, and retain it as long as needed to handle the request and meet legal obligations. If you choose GitHub, information you submit in a GitHub issue or form is sent to GitHub and is public unless you choose otherwise. Do not include passwords, private keys, sensitive personal information, private message contents, or illegal material unless necessary and safe; for child-safety reports, use email rather than public GitHub. GitHub’s own privacy policy governs GitHub’s handling of that information.</li>
+    <li><strong>No sale, ads, or analytics:</strong> We do not sell personal information, run advertising, or use analytics/tracking SDKs.</li>
+  </ul>
+
+  <h2 id="storage-retention-and-deletion">4. Storage, retention, and deletion</h2>
+  <p>Your profile, conversations, attachments, and settings are stored locally on your device. On Android, local conversation data and private identity keys are stored in Ember’s app-private storage using an encrypted local database and platform-protected key storage where available. Android cloud backup is disabled for Ember.</p>
+  <p>You can delete your local data at any time from <strong>Settings → Delete everything</strong>, which removes your local profile, chats, keys, the local vault key and platform keystore alias, and cached capture/attachment files from the device, then starts a fresh profile. You can also clear Ember’s storage or uninstall the app through Android settings. Because we do not hold your data on developer servers, we cannot delete data from your device remotely, but deleting it locally removes it from your device. Copies that other people have received, saved, or forwarded are outside our control.</p>
+
+  <h2>5. Security</h2>
+  <p>Ember uses encrypted peer-to-peer connections and stores local data in an encrypted vault. No security measure is perfect, and no app can protect data on a compromised device, against someone who has your unlocked device or passcode, or against a recipient who copies or screenshots content. Keep your device and passcode secure and verify friend identities when security matters.</p>
+
+  <h2>6. Reports, abuse, and moderation</h2>
+  <p>Ember is decentralized and does not host a central server of user content. You can block another user locally from any message; blocked users’ messages and calls are hidden on your device, and they cannot send you friend requests or direct messages. If you report content or a user, Ember opens an in-app report sheet with options to email <a href="mailto:overflowtn@gmail.com">overflowtn@gmail.com</a>, open a GitHub issue form, or copy the report details. Reports are used to review compliance with our <a href="terms.html">Community Guidelines &amp; Terms</a> and <a href="terms.html#child-safety">Child Safety Standards</a> and to improve safety features, and may be disclosed to law enforcement or service providers when required by law or necessary to address serious harm, including child sexual abuse and exploitation. We cannot remove content stored on other people’s devices or independent copies of the software, but we may remove content from official project spaces we control, restrict participation in those spaces, and cooperate with lawful requests.</p>
+
+  <h2>7. Children’s privacy</h2>
+  <p>Ember is intended only for adults aged 18 and over and is not directed to children. We do not knowingly collect personal information from children through a developer-operated service. If you believe a child is using Ember or has provided information, please contact us at <a href="mailto:overflowtn@gmail.com">overflowtn@gmail.com</a> or use <strong>Settings → Help &amp; safety</strong>. You can also report child-safety concerns to local law enforcement or the appropriate child-protection authority.</p>
+
+  <h2>8. International users</h2>
+  <p>Ember is peer-to-peer and does not maintain a developer server holding your personal data. Connections travel through the Tor network, and report/support interactions may use email or GitHub, which operate internationally. By using these features, you understand that information you submit may be processed in other countries under the applicable provider’s terms and privacy policy.</p>
+
+  <h2>9. Your choices and rights</h2>
+  <ul>
+    <li>Choose what to include in your local profile during setup; to change profile details, use <strong>Settings → Delete everything</strong> and create a new profile.</li>
+    <li>Manage microphone and biometric access in Android settings.</li>
+    <li>Block or unblock people in the app under <strong>Settings → Blocked users</strong>.</li>
+    <li>Delete local data with <strong>Settings → Delete everything</strong>, or uninstall the app / clear app storage.</li>
+    <li>Contact us by email at <a href="mailto:overflowtn@gmail.com">overflowtn@gmail.com</a> or via the issue tracker with privacy questions. Because we do not maintain accounts or a server database, we may not be able to identify data associated with you beyond what you voluntarily provide in your message.</li>
+  </ul>
+
+  <h2>10. Changes to this policy</h2>
+  <p>We may update this Privacy Policy to reflect changes to Ember or applicable requirements. We will update the “Last updated” date and, where appropriate, provide notice in the app or project repository. Continued use after an update means you accept the updated policy.</p>
+
+  <h2>11. Contact</h2>
+  <p>For privacy questions, data-safety inquiries, child-safety concerns, or reports, email <a href="mailto:overflowtn@gmail.com">overflowtn@gmail.com</a> or contact the Ember project through <a href="https://github.com/BinaryInkTN/Ember/issues" target="_blank" rel="noopener">github.com/BinaryInkTN/Ember/issues</a>. Our designated Child Safety and CSAM point of contact is the Ember project maintainer at BinaryInkTN, reachable at <a href="mailto:overflowtn@gmail.com">overflowtn@gmail.com</a>.</p>
+
+  <div class="note">Ember is open source. You can inspect the source code at <a href="https://github.com/BinaryInkTN/Ember" target="_blank" rel="noopener">github.com/BinaryInkTN/Ember</a> to verify how data is handled.</div>
+</main>
+<footer>
+  <div class="wrap">
+    <div class="links">
+      <a href="website.html">Ember website</a>
+      <a href="privacy.html">Privacy Policy</a>
+      <a href="terms.html">Community Guidelines &amp; Terms</a>
+      <a href="terms.html#child-safety">Child Safety Standards</a>
+      <a href="https://github.com/BinaryInkTN/Ember" target="_blank" rel="noopener">Source code</a>
+    </div>
+    <p>© 2026 BinaryInkTN · Ember is intended for adults aged 18 and over. Ember is independent software and is not affiliated with the Tor Project.</p>
+  </div>
+</footer>
+</body>
+</html>

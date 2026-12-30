@@ -121,16 +121,22 @@ int main(void)
         return 1;
 #ifdef __ANDROID__
     {
-        int available_w = 0, available_h = 0;
-        aroma_android_get_available_size_dp(&available_w, &available_h);
-        if (available_w > available_h) {
-            int swap = available_w;
-            available_w = available_h;
-            available_h = swap;
+        int win_w = android_window_width_dp();
+        int win_h = android_window_height_dp();
+        if (win_w < 300 || win_h < 500) {
+            int available_w = 0, available_h = 0;
+            aroma_android_get_available_size_dp(&available_w, &available_h);
+            win_w = available_w;
+            win_h = available_h;
         }
-        if (available_w >= 300 && available_h >= 500) {
-            g.screen_width = available_w;
-            g.screen_height = available_h;
+        if (win_w > win_h) {
+            int swap = win_w;
+            win_w = win_h;
+            win_h = swap;
+        }
+        if (win_w >= 300 && win_h >= 500) {
+            g.screen_width = win_w;
+            g.screen_height = win_h;
         }
     }
 #endif
@@ -193,8 +199,21 @@ int main(void)
     }
 #endif
 #ifdef __ANDROID__
+    g_android_top_inset = android_top_inset_dp();
     g_android_bottom_inset = android_nav_bottom_inset_dp();
-    g.screen_height -= g_android_bottom_inset;
+    if (g_android_top_inset < 0)
+        g_android_top_inset = 0;
+    if (g_android_bottom_inset < 0)
+        g_android_bottom_inset = 0;
+    g.screen_height -= g_android_top_inset + g_android_bottom_inset;
+    if (g.screen_height < 320)
+        g.screen_height = 320;
+    if (g.window) {
+        AromaNode *root = (AromaNode *)g.window;
+        root->content_inset_top = aroma_android_dp_to_px(g_android_top_inset);
+        if (root->content_inset_top < 0)
+            root->content_inset_top = 0;
+    }
 #endif
     g.mobile_layout = g.screen_width < 700 || g.screen_height < 520;
     g.rail_width = g.mobile_layout ? 0 : 52;
@@ -255,6 +274,7 @@ int main(void)
             page_history();
         update_tor_status(false);
         splash_tick();
+        legal_tick();
         poll_qr_scan();
         aroma_ui_render(g.window);
 #ifdef __EMSCRIPTEN__

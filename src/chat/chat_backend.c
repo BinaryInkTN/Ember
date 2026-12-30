@@ -778,7 +778,7 @@ static char s_android_picker_path[1024];
  bool backend_load_workspace(void)
 {
     return backend_load_account() && backend_load_friends() &&
-           backend_load_channels() &&
+           backend_load_blocked() && backend_load_channels() &&
            backend_load_preferences() &&
            backend_load_activity();
 }
@@ -878,6 +878,42 @@ static bool backend_load_friend_user(const cJSON *user, int request_id,
             backend_load_friend_user(user, request_id,
                                      &g.outgoing[g.outgoing_count]))
             ++g.outgoing_count;
+    }
+    cJSON_Delete(root);
+    return true;
+}
+
+ bool backend_load_blocked(void)
+{
+    if (!g.backend.ready)
+        return false;
+    cJSON *root = p2p_request(&g.backend, "GET", "/api/blocks", NULL);
+    const cJSON *blocked =
+        root ? cJSON_GetObjectItemCaseSensitive(root, "blocked") : NULL;
+    if (!cJSON_IsArray(blocked)) {
+        cJSON_Delete(root);
+        if (g.backend.error[0] == '\0')
+            snprintf(g.backend.error, sizeof(g.backend.error),
+                     "Local chat data returned an invalid block list.");
+        return false;
+    }
+    g.blocked_count = 0;
+    int count = cJSON_GetArraySize(blocked);
+    for (int i = 0; i < count && g.blocked_count < BLOCKED_LIMIT; ++i) {
+        const cJSON *item = cJSON_GetArrayItem(blocked, i);
+        int user_id = json_number(item, "id");
+        if (user_id < 1)
+            continue;
+        BlockedEntry *entry = &g.blocked[g.blocked_count];
+        memset(entry, 0, sizeof(*entry));
+        entry->user_id = user_id;
+        if (!copy_json_text(entry->name, sizeof(entry->name), item,
+                            "displayName"))
+            snprintf(entry->name, sizeof(entry->name), "Blocked user");
+        if (!copy_json_text(entry->username, sizeof(entry->username), item,
+                            "username"))
+            entry->username[0] = '\0';
+        ++g.blocked_count;
     }
     cJSON_Delete(root);
     return true;

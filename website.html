@@ -72,7 +72,7 @@ svg circle[role=button]{cursor:pointer}svg circle[role=button]:hover,svg circle.
 svg text{fill:var(--on);font-size:12px;text-anchor:middle;pointer-events:none}
 svg .i{font-size:20px;width:auto;overflow:visible;dominant-baseline:central}
 #pk{pointer-events:none}#pk circle{fill:var(--primary)}#pk text{fill:var(--on-primary);font-size:16px}
-footer{background:var(--cont);padding:32px 0;font-size:13px}footer p{font-size:13px}
+footer{background:var(--cont);padding:32px 0;font-size:13px}footer p{font-size:13px}footer a{color:var(--primary);text-decoration:none}footer a:hover{text-decoration:underline}
 #dots,.blob,.ripple{display:none}
 @media(max-width:800px){main section{padding:72px 0}.grid{grid-template-columns:1fr}.card.wide,#features .card:last-child{grid-column:auto}nav,.themes em{display:none}.themes button{padding:0 10px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}svg .path{animation:none}}
@@ -170,7 +170,7 @@ nav a[aria-current]::after{scale:1 1}
 <h1>Ember, a messenger that runs over Tor</h1>
 <p>Ember is a decentralized messenger that runs on the Tor network. Your messages are end-to-end encrypted, and the route they take is built to hide where you are.</p>
 <div class="row"><a class="btn" id="get" href="https://github.com/BinaryInkTN/Ember/releases/tag/0.0.1a">Download</a><a class="btn tonal" href="#net"><span class="i">route</span>See how it works</a></div>
-<p class="on" id="plat" aria-live="polite">Available on Linux and Android</p>
+<p class="on" id="plat" aria-live="polite">Available on Linux and Android · Adults 18+</p>
 </div>
 </section>
 <section id="how">
@@ -185,7 +185,7 @@ nav a[aria-current]::after{scale:1 1}
 </div>
 </div>
 <div class="grid">
-<div class="card"><h3>Peer-to-peer connections</h3><p>Ember connects peers directly through Tor onion services instead of relying on a conventional central chat server to carry every conversation. Supporting services still help with account, community and connection coordination.</p></div>
+<div class="card"><h3>Peer-to-peer connections</h3><p>Ember connects peers directly through Tor onion services instead of relying on a conventional central chat server to carry every conversation. Ember does not operate a central account or chat server: your local profile and conversations stay on your devices, and peers connect directly through Tor.</p></div>
 <div class="card"><h3>Tor</h3><p>Traffic is relayed in layers, so no single relay knows both who you are and who you’re talking to. Your internet provider may still be able to tell that you are using Tor. Tor helps conceal the destination and route of your connections, but it does not make your device or activity invisible.</p></div>
 <div class="card"><h3>End-to-end encrypted</h3><p>Only the people in the conversation hold the keys to read it. What you write, the files you send or a compromised device can still identify you.</p></div>
 </div>
@@ -243,7 +243,7 @@ nav a[aria-current]::after{scale:1 1}
 
 
 </main>
-<footer><div class="wrap"><p>Ember is an independent app that uses the Tor network and is not affiliated with the Tor Project. Ember is in alpha, so features, platform support and behavior may change. Tor protects network routing, not compromised devices, screenshots, recipient behavior or every form of metadata. Review the source and verify peer identities for security-sensitive conversations.</p></div></footer>
+<footer><div class="wrap"><p>Ember is an independent app that uses the Tor network and is not affiliated with the Tor Project. Ember is in alpha, so features, platform support and behavior may change. Tor protects network routing, not compromised devices, screenshots, recipient behavior or every form of metadata. Ember is intended for adults aged 18 and over. Review the source and verify peer identities for security-sensitive conversations.</p><p><a href="privacy.html">Privacy Policy</a> · <a href="terms.html">Community Guidelines &amp; Terms</a> · <a href="terms.html#child-safety">Child Safety Standards</a> · <a href="https://github.com/BinaryInkTN/Ember/issues">Support</a> · <a href="https://github.com/BinaryInkTN/Ember">Source</a></p></div></footer>
 <script>
 const $=s=>[...document.querySelectorAll(s)],r=document.documentElement;
 const says=["Lock: your device encrypts the message so only your friend can open it.",
